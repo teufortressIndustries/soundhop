@@ -969,11 +969,15 @@ impl AndroidManager {
         if SUPPORTED_AUDIO_CODECS.contains(&codec_clean.as_str()) {
             cmd.push(format!("--audio-codec={codec_clean}"));
         }
-        if let Some(src) = source.map(str::trim).filter(|s| !s.is_empty()) {
-            let src_clean = src.to_lowercase();
+        let effective_source = source
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        if let Some(ref src_clean) = effective_source {
             if !SUPPORTED_AUDIO_SOURCES.contains(&src_clean.as_str()) {
                 return Err(AndroidError::Message(format!(
-                    "Unsupported Android audio source: {src}"
+                    "Unsupported Android audio source: {}",
+                    source.unwrap_or_default()
                 )));
             }
             cmd.push(format!("--audio-source={src_clean}"));
@@ -985,7 +989,17 @@ impl AndroidManager {
             cmd.push(format!("--audio-bit-rate={br}"));
         }
         if duplicate {
-            cmd.push("--audio-dup".to_string());
+            if effective_source.as_deref() == Some("playback") {
+                cmd.push("--audio-dup".to_string());
+            } else {
+                crate::util::append_log_line(
+                    "WARN",
+                    &format!(
+                        "Ignoring duplicate_audio for source '{}': scrcpy --audio-dup requires --audio-source=playback",
+                        effective_source.as_deref().unwrap_or("output")
+                    ),
+                );
+            }
         }
         Ok(cmd)
     }
@@ -1565,7 +1579,7 @@ impl AndroidCaptureSession {
                 }
             });
         }
-        if let Some(stderr) = stderr_opt {
+        let stderr_handle = stderr_opt.map(|stderr| {
             let inner_clone = Arc::clone(&self.inner);
             thread::spawn(move || {
                 let reader = BufReader::new(stderr);
@@ -1579,7 +1593,53 @@ impl AndroidCaptureSession {
                     }
                     g.log_lines.push_back(line);
                 }
-            });
+            })
+        });
+
+        // Brief startup liveness check so immediate scrcpy failures (e.g. invalid flags
+        // or device errors) surface as an error instead of a false-positive "active" toast.
+        let mut failed_status = None;
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(25));
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut child) = g.child {
+                match child.try_wait() {
+                    Ok(Some(status)) if !status.success() => {
+                        failed_status = Some(status);
+                        break;
+                    }
+                    Ok(Some(_)) => break,
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            } else {
+                break;
+            }
+        }
+
+        if let Some(status) = failed_status {
+            if let Some(ref h) = stderr_handle {
+                for _ in 0..10 {
+                    if h.is_finished() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let (cleanup, detail) = {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let cleanup = Self::take_exited_cleanup(&mut g);
+                let detail = if !g.last_error.trim().is_empty() {
+                    g.last_error.clone()
+                } else {
+                    format!("scrcpy exited immediately with {status}")
+                };
+                (cleanup, detail)
+            };
+            if let Some((src_mod, sink_mod, prev_src)) = cleanup {
+                self.cleanup_virtual_mic(src_mod, sink_mod, &prev_src);
+            }
+            return Err(AndroidError::Message(detail));
         }
 
         Ok(self.status())
@@ -1656,6 +1716,94 @@ mod tests {
             .unwrap();
         assert!(args.contains(&"--audio-source=output".to_string()));
         assert!(args.contains(&"R58M123".to_string()));
+    }
+
+    #[test]
+    fn test_build_capture_args_gates_audio_dup_on_playback_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_scrcpy = dir.path().join("scrcpy");
+        fs::write(&fake_scrcpy, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_scrcpy, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mgr = AndroidManager::new(&fake_scrcpy.to_string_lossy(), "");
+
+        for src in [None, Some("output"), Some("mic")] {
+            let args = mgr
+                .build_capture_args("R58M123", "opus", src, Some(50), None, true)
+                .unwrap();
+            assert!(
+                !args.contains(&"--audio-dup".to_string()),
+                "unexpected --audio-dup for source {src:?}: {args:?}"
+            );
+        }
+
+        for src in [Some("playback"), Some(" Playback ")] {
+            let args = mgr
+                .build_capture_args("R58M123", "opus", src, Some(50), None, true)
+                .unwrap();
+            assert!(args.contains(&"--audio-source=playback".to_string()));
+            assert!(
+                args.contains(&"--audio-dup".to_string()),
+                "expected --audio-dup for source {src:?}: {args:?}"
+            );
+        }
+
+        let no_dup = mgr
+            .build_capture_args("R58M123", "opus", Some("playback"), Some(50), None, false)
+            .unwrap();
+        assert!(!no_dup.contains(&"--audio-dup".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_start_fails_when_scrcpy_exits_immediately_nonzero() {
+        use crate::backend::linux::LinuxAudioBackend;
+        use crate::util::{CommandResult, MockRunner};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_scrcpy = dir.path().join("scrcpy");
+        fs::write(
+            &fake_scrcpy,
+            b"#!/bin/sh\necho \"ERROR: --audio-dup is specific to --audio-source=playback\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_scrcpy, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mgr = Arc::new(AndroidManager::new(&fake_scrcpy.to_string_lossy(), ""));
+        let runner = Arc::new(MockRunner::new(|args, _| {
+            Ok(CommandResult {
+                args: args.to_vec(),
+                returncode: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }));
+        let backend: Arc<dyn AudioBackend> = Arc::new(LinuxAudioBackend::with_runner(runner));
+        let session = AndroidCaptureSession::new(mgr, backend);
+
+        let err = session
+            .start(
+                "R58M123",
+                "Pixel",
+                Some("opus"),
+                Some("output"),
+                false,
+                None,
+                None,
+                false,
+            )
+            .expect_err("start should fail when scrcpy exits immediately with non-zero status");
+        assert!(
+            err.to_string()
+                .contains("--audio-dup is specific to --audio-source=playback"),
+            "unexpected error: {err}"
+        );
+        assert!(!session.is_active());
     }
 
     #[cfg(unix)]

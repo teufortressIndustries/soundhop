@@ -60,6 +60,10 @@ impl PhoneViewState {
     }
 }
 
+pub(crate) fn can_duplicate_audio(source: &str, as_mic: bool) -> bool {
+    !as_mic && source.trim().eq_ignore_ascii_case("playback")
+}
+
 pub(crate) fn can_use_usb_web_reverse(
     snap: &GuiSnapshot,
     dev: &soundhop_core::android::AdbDevice,
@@ -339,7 +343,8 @@ pub fn render(
                                         codec: state.codec.clone(),
                                         source: state.source.clone(),
                                         buffer_ms: state.buffer_ms,
-                                        duplicate: state.duplicate,
+                                        duplicate: state.duplicate
+                                            && can_duplicate_audio(&state.source, state.as_mic),
                                         as_mic: state.as_mic,
                                     });
                                 }
@@ -497,30 +502,41 @@ pub fn render(
                 .strong(),
         );
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        let can_dup = can_duplicate_audio(&state.source, state.as_mic);
+        let mut dup_enabled = state.duplicate && can_dup;
+        let dup_row = ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(
                     RichText::new("Keep playing on phone speakers too")
-                        .color(pal.text)
+                        .color(if can_dup { pal.text } else { pal.text_muted })
                         .size(13.5),
                 );
-                ui.label(
-                    RichText::new("Hear audio on both your phone and computer at the same time.")
-                        .color(pal.text_muted)
-                        .size(12.0),
-                );
+                let desc = if can_dup {
+                    "Hear audio on both your phone and computer at the same time."
+                } else {
+                    "Requires Capture From = App Playback (Audio Quality & Latency)."
+                };
+                ui.label(RichText::new(desc).color(pal.text_muted).size(12.0));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if toggle_switch(ui, pal, &mut state.duplicate).changed() {
-                    backend.send(GuiCommand::SaveConfigPatch {
-                        patch: serde_json::json!({
-                            "android": { "duplicate_audio": state.duplicate }
-                        }),
-                        toast: None,
-                    });
-                }
+                ui.add_enabled_ui(can_dup, |ui| {
+                    if toggle_switch(ui, pal, &mut dup_enabled).changed() {
+                        state.duplicate = dup_enabled;
+                        backend.send(GuiCommand::SaveConfigPatch {
+                            patch: serde_json::json!({
+                                "android": { "duplicate_audio": state.duplicate }
+                            }),
+                            toast: None,
+                        });
+                    }
+                });
             });
         });
+        if !can_dup {
+            dup_row.response.on_hover_text(
+                "Phone speaker duplication (--audio-dup) is only supported when Capture From is set to App Playback.",
+            );
+        }
 
         ui.add_space(10.0);
         #[cfg(target_os = "windows")]
@@ -825,5 +841,14 @@ mod tests {
         snap.android_tools.adb_path = None;
         snap.adb_ready = false;
         assert!(!can_use_usb_web_reverse(&snap, &usb_ready));
+    }
+
+    #[test]
+    fn test_can_duplicate_audio_requires_playback_and_not_as_mic() {
+        assert!(can_duplicate_audio("playback", false));
+        assert!(can_duplicate_audio(" Playback ", false));
+        assert!(!can_duplicate_audio("output", false));
+        assert!(!can_duplicate_audio("mic", false));
+        assert!(!can_duplicate_audio("playback", true));
     }
 }
