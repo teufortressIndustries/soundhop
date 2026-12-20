@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::android::{AdbMdnsBrowser, DiscoveredAdbDevice};
+use crate::android::{is_bluetooth_affected_source, AdbMdnsBrowser, DiscoveredAdbDevice};
 use crate::constants::{OFFLINE_PROBE_LIMIT, SUPERVISOR_INTERVAL_SECS, VERSION};
 use crate::controller::{ConnectOptions, Controller};
 use crate::discovery::{
@@ -28,6 +28,8 @@ use crate::util::{
 };
 
 const ANDROID_AUTO_RECONNECT_MAX_ATTEMPTS: u32 = 3;
+const ANDROID_BT_CHECK_INTERVAL_SECS: u64 = 4;
+const ANDROID_BT_RESUME_DEBOUNCE_MS: u64 = 1500;
 
 #[derive(Debug, Clone)]
 pub(crate) struct AndroidReconnectTarget {
@@ -53,6 +55,11 @@ pub(crate) struct AndroidSupervisorState {
     pub max_reconnect_attempts: u32,
     pub next_reconnect_after: Option<Instant>,
     pub backoff_base: Duration,
+    pub last_bt_check: Option<Instant>,
+    pub bt_check_interval: Duration,
+    pub bt_disconnected_since: Option<Instant>,
+    pub bt_resume_debounce: Duration,
+    pub bt_notify_only_warned: bool,
 }
 
 impl Default for AndroidSupervisorState {
@@ -66,6 +73,11 @@ impl Default for AndroidSupervisorState {
             max_reconnect_attempts: ANDROID_AUTO_RECONNECT_MAX_ATTEMPTS,
             next_reconnect_after: None,
             backoff_base: Duration::from_secs(2),
+            last_bt_check: None,
+            bt_check_interval: Duration::from_secs(ANDROID_BT_CHECK_INTERVAL_SECS),
+            bt_disconnected_since: None,
+            bt_resume_debounce: Duration::from_millis(ANDROID_BT_RESUME_DEBOUNCE_MS),
+            bt_notify_only_warned: false,
         }
     }
 }
@@ -685,6 +697,12 @@ impl Daemon {
         }
     }
 
+    fn notify_android(&self, body: &str) {
+        if self.controller.should_notify(None) {
+            crate::util::notify("SoundHop", body, "normal");
+        }
+    }
+
     pub(crate) fn run_android_supervisor_tick(&self, tracker: &mut AndroidSupervisorState) {
         let cfg = lock_or_recover(&self.controller.config).clone();
 
@@ -760,7 +778,122 @@ impl Daemon {
 
         self.prune_web_adb_reverse_serials(&cfg, scanned_devices.as_deref());
 
-        // 2. Bounded auto-reconnect on Android audio session drop.
+        // 2. Bluetooth-aware Android audio session supervision.
+        // Case 1: Session is currently paused because Bluetooth headphones are connected.
+        if self.controller.android_session.is_paused_for_bluetooth() {
+            if self.android_manually_stopped.load(Ordering::SeqCst) {
+                self.controller.android_session.clear_bluetooth_pause();
+                tracker.bt_disconnected_since = None;
+                return;
+            }
+            let poll_due = tracker
+                .last_bt_check
+                .is_none_or(|t| t.elapsed() >= tracker.bt_check_interval)
+                || tracker
+                    .bt_disconnected_since
+                    .is_some_and(|s| s.elapsed() >= tracker.bt_resume_debounce);
+            if !poll_due {
+                return;
+            }
+            tracker.last_bt_check = Some(Instant::now());
+
+            let target_opt = tracker
+                .last_session
+                .clone()
+                .or_else(|| lock_or_recover(&self.android_last_session).clone());
+            let Some(target) = target_opt else {
+                return;
+            };
+            let display_phone = if target.device_name.is_empty() {
+                target.serial.as_str()
+            } else {
+                target.device_name.as_str()
+            };
+
+            match self
+                .controller
+                .android_manager
+                .get_bluetooth_audio_state(&target.serial)
+            {
+                Ok(bt) if bt.connected => {
+                    tracker.bt_disconnected_since = None;
+                    self.controller
+                        .android_session
+                        .update_bluetooth_device(&bt.display_label(), &bt.profile);
+                }
+                Ok(_) => {
+                    let since = *tracker.bt_disconnected_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() < tracker.bt_resume_debounce {
+                        return;
+                    }
+                    match self.controller.android_session.start(
+                        &target.serial,
+                        &target.device_name,
+                        Some(&target.codec),
+                        Some(&target.source),
+                        target.as_mic,
+                        target.buffer_ms,
+                        target.bit_rate,
+                        target.duplicate,
+                    ) {
+                        Ok(_) => {
+                            tracker.bt_disconnected_since = None;
+                            tracker.reconnect_attempts = 0;
+                            tracker.next_reconnect_after = None;
+                            tracker.was_active = true;
+                            tracker.bt_notify_only_warned = false;
+                            tracker.last_session = Some(target.clone());
+                            *lock_or_recover(&self.android_last_session) = Some(target.clone());
+                            let now = now_secs();
+                            {
+                                let mut st = lock_or_recover(&self.controller.state);
+                                st.android_active = true;
+                                st.android_serial = target.serial.clone();
+                                st.android_model = target.device_name.clone();
+                                st.android_codec = target.codec.clone();
+                                st.android_source = target.source.clone();
+                                st.android_as_mic = target.as_mic;
+                                st.android_since = now;
+                                st.remember_android_device(
+                                    &target.serial,
+                                    &target.device_name,
+                                    "",
+                                    &target.wifi_host,
+                                    target.wifi_port,
+                                    !target.wifi_host.is_empty(),
+                                    true,
+                                    Some(now),
+                                );
+                            }
+                            self.controller.save();
+                            let msg = format!(
+                                "Phone audio resumed from {display_phone} — Bluetooth disconnected."
+                            );
+                            crate::util::append_log_line("INFO", &msg);
+                            self.notify_android(&msg);
+                        }
+                        Err(err) => {
+                            tracker.bt_disconnected_since = None;
+                            tracker.was_active = true;
+                            self.controller.android_session.clear_bluetooth_pause();
+                            crate::util::append_log_line(
+                                "WARN",
+                                &format!(
+                                    "Failed to resume Android audio session for {} after Bluetooth disconnect: {err}",
+                                    target.serial
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Transient ADB error or unplugged device — never trigger a false resume.
+                }
+            }
+            return;
+        }
+
+        // Case 2: Session is currently active — monitor Bluetooth routing on `output` only.
         if self.controller.android_session.is_active() {
             let sess = self.controller.android_session.status();
             let serial = sess["serial"].as_str().unwrap_or("").to_string();
@@ -793,8 +926,97 @@ impl Daemon {
             tracker.reconnect_attempts = 0;
             tracker.next_reconnect_after = None;
             tracker.last_session = Some(target.clone());
-            *lock_or_recover(&self.android_last_session) = Some(target);
+            *lock_or_recover(&self.android_last_session) = Some(target.clone());
             self.android_manually_stopped.store(false, Ordering::SeqCst);
+
+            let bt_policy = cfg.android.bluetooth_policy.as_str();
+            if is_bluetooth_affected_source(&target.source, target.as_mic)
+                && bt_policy != "ignore"
+                && tracker
+                    .last_bt_check
+                    .is_none_or(|t| t.elapsed() >= tracker.bt_check_interval)
+            {
+                tracker.last_bt_check = Some(Instant::now());
+                let display_phone = if target.device_name.is_empty() {
+                    target.serial.as_str()
+                } else {
+                    target.device_name.as_str()
+                };
+                match self
+                    .controller
+                    .android_manager
+                    .get_bluetooth_audio_state(&target.serial)
+                {
+                    Ok(bt) if bt.connected => {
+                        let bt_label = bt.display_label();
+                        match bt_policy {
+                            "pause_and_resume" => {
+                                self.controller.android_session.set_paused_for_bluetooth(
+                                    &target.serial,
+                                    display_phone,
+                                    &target.codec,
+                                    &target.source,
+                                    &bt_label,
+                                    &bt.profile,
+                                );
+                                {
+                                    let mut st = lock_or_recover(&self.controller.state);
+                                    st.android_active = false;
+                                }
+                                self.controller.save();
+                                tracker.bt_disconnected_since = None;
+                                tracker.reconnect_attempts = 0;
+                                let msg = format!(
+                                    "Phone audio paused — {bt_label} connected to {display_phone}. Will resume when Bluetooth disconnects."
+                                );
+                                crate::util::append_log_line("INFO", &msg);
+                                self.notify_android(&msg);
+                            }
+                            "stop" => {
+                                self.android_manually_stopped.store(true, Ordering::SeqCst);
+                                *lock_or_recover(&self.android_last_session) = None;
+                                tracker.last_session = None;
+                                tracker.was_active = false;
+                                tracker.bt_disconnected_since = None;
+                                let _ = self.controller.android_session.stop();
+                                {
+                                    let mut st = lock_or_recover(&self.controller.state);
+                                    st.android_active = false;
+                                }
+                                self.controller.save();
+                                let msg = format!(
+                                    "Phone audio stopped — {bt_label} connected to {display_phone}."
+                                );
+                                crate::util::append_log_line("INFO", &msg);
+                                self.notify_android(&msg);
+                            }
+                            "notify_only" => {
+                                self.controller
+                                    .android_session
+                                    .update_bluetooth_device(&bt_label, &bt.profile);
+                                if !tracker.bt_notify_only_warned {
+                                    tracker.bt_notify_only_warned = true;
+                                    let msg = format!(
+                                        "{bt_label} connected to {display_phone} — PC audio will stop while Bluetooth is active."
+                                    );
+                                    crate::util::append_log_line("WARN", &msg);
+                                    self.notify_android(&msg);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(_) => {
+                        tracker.bt_notify_only_warned = false;
+                        self.controller
+                            .android_session
+                            .update_bluetooth_device("", "");
+                    }
+                    Err(_) => {
+                        // Ignore transient ADB errors while streaming.
+                    }
+                }
+            }
             return;
         }
 
@@ -819,13 +1041,58 @@ impl Daemon {
             return;
         };
 
-        tracker.reconnect_attempts += 1;
         if !target.wifi_host.is_empty() {
             let _ = self
                 .controller
                 .android_manager
                 .connect_wifi(&target.wifi_host, target.wifi_port);
         }
+
+        if is_bluetooth_affected_source(&target.source, target.as_mic)
+            && cfg.android.bluetooth_policy == "pause_and_resume"
+        {
+            if let Ok(bt) = self
+                .controller
+                .android_manager
+                .get_bluetooth_audio_state(&target.serial)
+            {
+                if bt.connected {
+                    let display_phone = if target.device_name.is_empty() {
+                        target.serial.as_str()
+                    } else {
+                        target.device_name.as_str()
+                    };
+                    let bt_label = bt.display_label();
+                    tracker.reconnect_attempts = 0;
+                    tracker.next_reconnect_after = None;
+                    tracker.bt_disconnected_since = None;
+                    tracker.last_bt_check = Some(Instant::now());
+                    tracker.last_session = Some(target.clone());
+                    *lock_or_recover(&self.android_last_session) = Some(target.clone());
+                    self.controller.android_session.set_paused_for_bluetooth(
+                        &target.serial,
+                        display_phone,
+                        &target.codec,
+                        &target.source,
+                        &bt_label,
+                        &bt.profile,
+                    );
+                    {
+                        let mut st = lock_or_recover(&self.controller.state);
+                        st.android_active = false;
+                    }
+                    self.controller.save();
+                    let msg = format!(
+                        "Phone audio paused — {bt_label} connected to {display_phone}. Will resume when Bluetooth disconnects."
+                    );
+                    crate::util::append_log_line("INFO", &msg);
+                    self.notify_android(&msg);
+                    return;
+                }
+            }
+        }
+
+        tracker.reconnect_attempts += 1;
 
         match self.controller.android_session.start(
             &target.serial,
@@ -1778,23 +2045,133 @@ impl Daemon {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
 
+                let (wifi_host, wifi_port) = split_wifi_serial(serial);
+                let cfg_android = lock_or_recover(&self.controller.config).android.clone();
+                let eff_codec = codec
+                    .map(str::to_string)
+                    .unwrap_or(cfg_android.default_codec);
+                let eff_source = if as_mic {
+                    "mic".to_string()
+                } else {
+                    source
+                        .map(str::to_string)
+                        .unwrap_or(cfg_android.default_source)
+                };
+                let bt_policy = cfg_android.bluetooth_policy.as_str();
+                let display_phone = if name.is_empty() { serial } else { name };
+                let mut notify_only_bt: Option<crate::android::BluetoothAudioState> = None;
+
+                if is_bluetooth_affected_source(&eff_source, as_mic) && bt_policy != "ignore" {
+                    if let Ok(bt) = self
+                        .controller
+                        .android_manager
+                        .get_bluetooth_audio_state(serial)
+                    {
+                        if bt.connected {
+                            let bt_label = bt.display_label();
+                            match bt_policy {
+                                "pause_and_resume" => {
+                                    self.android_manually_stopped.store(false, Ordering::SeqCst);
+                                    *lock_or_recover(&self.android_last_session) =
+                                        Some(AndroidReconnectTarget {
+                                            serial: serial.to_string(),
+                                            device_name: display_phone.to_string(),
+                                            codec: eff_codec.clone(),
+                                            source: eff_source.clone(),
+                                            as_mic,
+                                            buffer_ms,
+                                            bit_rate,
+                                            duplicate,
+                                            wifi_host: wifi_host.clone(),
+                                            wifi_port,
+                                        });
+                                    let st =
+                                        self.controller.android_session.set_paused_for_bluetooth(
+                                            serial,
+                                            display_phone,
+                                            &eff_codec,
+                                            &eff_source,
+                                            &bt_label,
+                                            &bt.profile,
+                                        );
+                                    let now = now_secs();
+                                    {
+                                        let mut state = lock_or_recover(&self.controller.state);
+                                        state.android_active = false;
+                                        state.android_serial = serial.to_string();
+                                        state.android_model = display_phone.to_string();
+                                        state.android_codec = eff_codec;
+                                        state.android_source = eff_source;
+                                        state.android_as_mic = as_mic;
+                                        state.remember_android_device(
+                                            serial,
+                                            display_phone,
+                                            "",
+                                            &wifi_host,
+                                            wifi_port,
+                                            !wifi_host.is_empty(),
+                                            true,
+                                            Some(now),
+                                        );
+                                    }
+                                    self.controller.save();
+                                    let msg = format!(
+                                        "Phone audio paused — {bt_label} connected to {display_phone}. Will resume when Bluetooth disconnects."
+                                    );
+                                    crate::util::append_log_line("INFO", &msg);
+                                    self.notify_android(&msg);
+                                    return serde_json::json!({
+                                        "ok": true,
+                                        "paused_for_bluetooth": true,
+                                        "bluetooth_device": bt_label,
+                                        "session": st,
+                                    });
+                                }
+                                "stop" => {
+                                    let err = format!(
+                                        "Bluetooth audio ({bt_label}) is connected to {display_phone}. Disconnect Bluetooth or switch Capture From to App Playback."
+                                    );
+                                    crate::util::append_log_line("WARN", &err);
+                                    self.notify_android(&err);
+                                    return serde_json::json!({ "ok": false, "error": err });
+                                }
+                                "notify_only" => {
+                                    notify_only_bt = Some(bt);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
                 match self.controller.android_session.start(
-                    serial, name, codec, source, as_mic, buffer_ms, bit_rate, duplicate,
+                    serial,
+                    name,
+                    Some(&eff_codec),
+                    Some(&eff_source),
+                    as_mic,
+                    buffer_ms,
+                    bit_rate,
+                    duplicate,
                 ) {
-                    Ok(st) => {
+                    Ok(mut st) => {
+                        if let Some(bt) = notify_only_bt {
+                            let bt_label = bt.display_label();
+                            self.controller
+                                .android_session
+                                .update_bluetooth_device(&bt_label, &bt.profile);
+                            st = self.controller.android_session.status();
+                            let msg = format!(
+                                "{bt_label} connected to {display_phone} — PC audio will stop while Bluetooth is active."
+                            );
+                            crate::util::append_log_line("WARN", &msg);
+                            self.notify_android(&msg);
+                        }
                         self.android_manually_stopped.store(false, Ordering::SeqCst);
-                        let (wifi_host, wifi_port) = split_wifi_serial(serial);
-                        let cfg_android = lock_or_recover(&self.controller.config).android.clone();
-                        let eff_codec = codec
-                            .map(str::to_string)
-                            .unwrap_or(cfg_android.default_codec);
-                        let eff_source = source
-                            .map(str::to_string)
-                            .unwrap_or(cfg_android.default_source);
                         *lock_or_recover(&self.android_last_session) =
                             Some(AndroidReconnectTarget {
                                 serial: serial.to_string(),
-                                device_name: name.to_string(),
+                                device_name: display_phone.to_string(),
                                 codec: eff_codec.clone(),
                                 source: eff_source.clone(),
                                 as_mic,
@@ -1809,14 +2186,14 @@ impl Daemon {
                             let mut state = lock_or_recover(&self.controller.state);
                             state.android_active = true;
                             state.android_serial = serial.to_string();
-                            state.android_model = name.to_string();
+                            state.android_model = display_phone.to_string();
                             state.android_codec = eff_codec;
                             state.android_source = eff_source;
                             state.android_as_mic = as_mic;
                             state.android_since = now;
                             state.remember_android_device(
                                 serial,
-                                name,
+                                display_phone,
                                 "",
                                 &wifi_host,
                                 wifi_port,
@@ -1826,6 +2203,82 @@ impl Daemon {
                             );
                         }
                         self.controller.save();
+                        serde_json::json!({ "ok": true, "session": st })
+                    }
+                    Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+                }
+            }
+            "android_resume" => {
+                if !self.controller.android_session.is_paused_for_bluetooth() {
+                    if self.controller.android_session.is_active() {
+                        return serde_json::json!({
+                            "ok": true,
+                            "session": self.controller.android_session.status(),
+                        });
+                    }
+                    return serde_json::json!({
+                        "ok": false,
+                        "error": "No paused Android audio session to resume.",
+                    });
+                }
+                let Some(target) = lock_or_recover(&self.android_last_session).clone() else {
+                    return serde_json::json!({
+                        "ok": false,
+                        "error": "No saved Android audio session target to resume.",
+                    });
+                };
+                let display_phone = if target.device_name.is_empty() {
+                    target.serial.as_str()
+                } else {
+                    target.device_name.as_str()
+                };
+                if let Ok(bt) = self
+                    .controller
+                    .android_manager
+                    .get_bluetooth_audio_state(&target.serial)
+                {
+                    if bt.connected {
+                        let bt_label = bt.display_label();
+                        self.controller
+                            .android_session
+                            .update_bluetooth_device(&bt_label, &bt.profile);
+                        return serde_json::json!({
+                            "ok": false,
+                            "error": format!(
+                                "{bt_label} is still connected to {display_phone}. Disconnect Bluetooth or switch Capture From to App Playback."
+                            ),
+                        });
+                    }
+                }
+                match self.controller.android_session.start(
+                    &target.serial,
+                    &target.device_name,
+                    Some(&target.codec),
+                    Some(&target.source),
+                    target.as_mic,
+                    target.buffer_ms,
+                    target.bit_rate,
+                    target.duplicate,
+                ) {
+                    Ok(st) => {
+                        self.android_manually_stopped.store(false, Ordering::SeqCst);
+                        let now = now_secs();
+                        {
+                            let mut state = lock_or_recover(&self.controller.state);
+                            state.android_active = true;
+                            state.android_serial = target.serial.clone();
+                            state.android_model = display_phone.to_string();
+                            state.android_codec = target.codec.clone();
+                            state.android_source = target.source.clone();
+                            state.android_as_mic = target.as_mic;
+                            state.android_since = now;
+                        }
+                        self.controller.save();
+                        let msg = format!(
+                            "Phone audio resumed from {display_phone} — Bluetooth disconnected."
+                        );
+                        crate::util::append_log_line("INFO", &msg);
+                        self.notify_android(&msg);
                         serde_json::json!({ "ok": true, "session": st })
                     }
                     Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
@@ -2643,5 +3096,207 @@ mod tests {
             .unwrap()
             .iter()
             .any(|c| c.contains("USB999") && c.contains("reverse --remove")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_daemon_android_bluetooth_pause_resume_and_playback_exempt() {
+        use crate::android::{AndroidCaptureSession, AndroidManager};
+        use crate::backend::linux::LinuxAudioBackend;
+        use crate::util::{CommandResult, MockRunner};
+
+        const BT_CONNECTED_DUMP: &str = "\
+- STREAM_MUSIC:
+   Devices: bt_a2dp(80)
+AudioDeviceBroker:
+  Connected devices:
+    [DeviceInfo: type:0x80 (bt_a2dp) name:Redmi Buds 6 Pro addr:XX:XX:XX:XX:E3:5F codec: 23000000]
+";
+        const BT_DISCONNECTED_DUMP: &str = "\
+- STREAM_MUSIC:
+   Devices: speaker(2)
+AudioDeviceBroker:
+  Connected devices:
+    [DeviceInfo: type:0x10 (bt_sco) name: addr:XX:XX:XX:XX:00:00 codec: 0]
+";
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let state_path = dir.path().join("state.json");
+        let fake_adb = dir.path().join("adb");
+        let fake_scrcpy = dir.path().join("scrcpy");
+        fs::write(&fake_adb, b"#!/bin/sh\n").unwrap();
+        fs::write(&fake_scrcpy, b"#!/bin/sh\nexec sleep 30\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_adb, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&fake_scrcpy, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // 0 = disconnected, 1 = connected, 2 = adb error
+        let bt_mode = Arc::new(std::sync::atomic::AtomicU8::new(1));
+        let bt_mode_c = Arc::clone(&bt_mode);
+        let runner = Arc::new(MockRunner::new(move |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("dumpsys audio") {
+                return match bt_mode_c.load(Ordering::SeqCst) {
+                    1 => Ok(CommandResult {
+                        args: args.to_vec(),
+                        returncode: 0,
+                        stdout: BT_CONNECTED_DUMP.to_string(),
+                        stderr: String::new(),
+                    }),
+                    2 => Ok(CommandResult {
+                        args: args.to_vec(),
+                        returncode: 1,
+                        stdout: String::new(),
+                        stderr: "adb: device offline".to_string(),
+                    }),
+                    _ => Ok(CommandResult {
+                        args: args.to_vec(),
+                        returncode: 0,
+                        stdout: BT_DISCONNECTED_DUMP.to_string(),
+                        stderr: String::new(),
+                    }),
+                };
+            }
+            Ok(CommandResult {
+                args: args.to_vec(),
+                returncode: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }));
+
+        let backend: Arc<dyn crate::backend::AudioBackend> =
+            Arc::new(LinuxAudioBackend::with_runner(Arc::clone(&runner) as _));
+        let android_mgr = Arc::new(AndroidManager::with_runner(
+            &fake_scrcpy.to_string_lossy(),
+            &fake_adb.to_string_lossy(),
+            runner,
+        ));
+        let android_session = Arc::new(AndroidCaptureSession::new(
+            Arc::clone(&android_mgr),
+            Arc::clone(&backend),
+        ));
+        let mut controller = Controller::new(
+            None,
+            None,
+            Some(backend),
+            Some(cfg_path),
+            Some(state_path),
+            false,
+        );
+        controller.android_manager = android_mgr;
+        controller.android_session = android_session;
+        let controller = Arc::new(controller);
+        controller.set_save_enabled(false);
+        {
+            let mut cfg = lock_or_recover(&controller.config);
+            cfg.android.auto_switch_wifi = false;
+            cfg.android.auto_reconnect = true;
+            cfg.android.bluetooth_policy = "pause_and_resume".to_string();
+        }
+        let daemon = Daemon::with_controller(Arc::clone(&controller), None);
+        let mut tracker = AndroidSupervisorState {
+            bt_check_interval: Duration::ZERO,
+            bt_resume_debounce: Duration::ZERO,
+            ..Default::default()
+        };
+
+        // 1. android_start with BT connected on "output" -> paused_for_bluetooth (no scrcpy spawned).
+        let start_out = daemon.handle_ipc(serde_json::json!({
+            "cmd": "android_start",
+            "serial": "192.168.1.99:5555",
+            "device_name": "Xiaomi 2211133G",
+            "codec": "aac",
+            "source": "output",
+            "as_mic": false,
+        }));
+        assert_eq!(start_out["ok"], true);
+        assert_eq!(start_out["paused_for_bluetooth"], true);
+        assert_eq!(start_out["bluetooth_device"], "Redmi Buds 6 Pro");
+        assert!(!daemon.controller.android_session.is_active());
+        assert!(daemon.controller.android_session.is_paused_for_bluetooth());
+
+        // 5a. android_resume while BT still connected returns error.
+        let resume_err = daemon.handle_ipc(serde_json::json!({ "cmd": "android_resume" }));
+        assert_eq!(resume_err["ok"], false);
+        assert!(resume_err["error"]
+            .as_str()
+            .unwrap()
+            .contains("Redmi Buds 6 Pro"));
+
+        // 1b. BT disconnects -> supervisor tick resumes scrcpy automatically.
+        bt_mode.store(0, Ordering::SeqCst);
+        daemon.run_android_supervisor_tick(&mut tracker);
+        assert!(daemon.controller.android_session.is_active());
+        assert!(!daemon.controller.android_session.is_paused_for_bluetooth());
+
+        // 3. Mid-session BT connect -> pauses scrcpy; ADB error does NOT falsely resume; BT disconnect resumes.
+        bt_mode.store(1, Ordering::SeqCst);
+        daemon.run_android_supervisor_tick(&mut tracker);
+        assert!(!daemon.controller.android_session.is_active());
+        assert!(daemon.controller.android_session.is_paused_for_bluetooth());
+
+        bt_mode.store(2, Ordering::SeqCst);
+        daemon.run_android_supervisor_tick(&mut tracker);
+        assert!(!daemon.controller.android_session.is_active());
+        assert!(
+            daemon.controller.android_session.is_paused_for_bluetooth(),
+            "transient ADB error must not trigger resume"
+        );
+
+        bt_mode.store(0, Ordering::SeqCst);
+        daemon.run_android_supervisor_tick(&mut tracker);
+        assert!(daemon.controller.android_session.is_active());
+
+        // 4. android_stop while paused clears pause and prevents auto-resume on BT disconnect.
+        bt_mode.store(1, Ordering::SeqCst);
+        daemon.run_android_supervisor_tick(&mut tracker);
+        assert!(daemon.controller.android_session.is_paused_for_bluetooth());
+        let stop_res = daemon.handle_ipc(serde_json::json!({ "cmd": "android_stop" }));
+        assert_eq!(stop_res["ok"], true);
+        assert!(!daemon.controller.android_session.is_paused_for_bluetooth());
+        bt_mode.store(0, Ordering::SeqCst);
+        daemon.run_android_supervisor_tick(&mut tracker);
+        assert!(!daemon.controller.android_session.is_active());
+
+        // 5b. android_resume succeeds immediately once BT is disconnected.
+        bt_mode.store(1, Ordering::SeqCst);
+        let _ = daemon.handle_ipc(serde_json::json!({
+            "cmd": "android_start",
+            "serial": "192.168.1.99:5555",
+            "device_name": "Xiaomi 2211133G",
+            "source": "output",
+        }));
+        assert!(daemon.controller.android_session.is_paused_for_bluetooth());
+        bt_mode.store(0, Ordering::SeqCst);
+        let resume_ok = daemon.handle_ipc(serde_json::json!({ "cmd": "android_resume" }));
+        assert_eq!(resume_ok["ok"], true);
+        assert!(daemon.controller.android_session.is_active());
+        let _ = daemon.handle_ipc(serde_json::json!({ "cmd": "android_stop" }));
+
+        // 2. android_start with BT connected on "playback" starts scrcpy normally (exempt from BT pause).
+        bt_mode.store(1, Ordering::SeqCst);
+        let start_pb = daemon.handle_ipc(serde_json::json!({
+            "cmd": "android_start",
+            "serial": "192.168.1.99:5555",
+            "device_name": "Xiaomi 2211133G",
+            "codec": "aac",
+            "source": "playback",
+            "as_mic": false,
+        }));
+        assert_eq!(start_pb["ok"], true);
+        assert!(start_pb.get("paused_for_bluetooth").is_none());
+        assert!(daemon.controller.android_session.is_active());
+        assert!(!daemon.controller.android_session.is_paused_for_bluetooth());
+
+        // Supervisor tick also leaves "playback" active even while BT is connected.
+        daemon.run_android_supervisor_tick(&mut tracker);
+        assert!(daemon.controller.android_session.is_active());
+        assert!(!daemon.controller.android_session.is_paused_for_bluetooth());
+
+        let _ = daemon.controller.android_session.stop();
     }
 }

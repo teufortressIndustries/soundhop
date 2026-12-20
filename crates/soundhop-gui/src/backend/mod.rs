@@ -173,6 +173,8 @@ impl GuiBackend {
                         let snap = read_or_recover(&poller_worker.snapshot);
                         snap.connected
                             || snap.audio_active
+                            || snap.android_session_active
+                            || snap.android_paused_for_bluetooth
                             || snap.web_broadcast_active
                             || snap.busy_message.is_some()
                     };

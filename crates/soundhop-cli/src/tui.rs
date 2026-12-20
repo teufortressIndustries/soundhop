@@ -513,7 +513,9 @@ impl TuiState {
                 Err(e) => self.status_message = format!("Mic disable error: {e}"),
             },
             KeyCode::Char('a') => {
-                if self.controller.android_session.is_active() {
+                if self.controller.android_session.is_active()
+                    || self.controller.android_session.is_paused_for_bluetooth()
+                {
                     let _ = self.controller.android_session.stop();
                     self.status_message = "Stopped Android audio capture.".to_string();
                 } else {
@@ -1068,10 +1070,26 @@ fn draw_mic_android_tab(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .get("active")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let and_paused_bt = and_st
+        .get("paused_for_bluetooth")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let and_bt_device = and_st
+        .get("bluetooth_device")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Bluetooth headphones");
     let and_dev = and_st
         .get("device_name")
         .and_then(|v| v.as_str())
         .unwrap_or("None");
+    let and_status_label = if and_active {
+        "Yes".to_string()
+    } else if and_paused_bt {
+        format!("Paused (Bluetooth: {and_bt_device})")
+    } else {
+        "No".to_string()
+    };
 
     let text = vec![
         Line::from(Span::styled(
@@ -1104,9 +1122,7 @@ fn draw_mic_android_tab(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(format!(
-            "  Listening: {} | Phone: {}",
-            if and_active { "Yes" } else { "No" },
-            and_dev
+            "  Listening: {and_status_label} | Phone: {and_dev}"
         )),
         Line::from("  Keys: [a] Start / Stop Listening | [w] Switch USB to Wi-Fi"),
     ];

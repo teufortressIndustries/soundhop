@@ -154,6 +154,11 @@ pub(super) fn apply_optimistic_update(snap: &mut GuiSnapshot, cmd: &GuiCommand) 
         }
         GuiCommand::AndroidStop => {
             snap.android_session_active = false;
+            snap.android_paused_for_bluetooth = false;
+            snap.android_bluetooth_device.clear();
+        }
+        GuiCommand::AndroidResume => {
+            snap.busy_message = Some("Checking phone Bluetooth status...".to_string());
         }
         GuiCommand::StartWebBroadcast { keep_local } => {
             snap.web_broadcast_active = true;

@@ -116,6 +116,8 @@ pub struct GuiSnapshot {
     pub android_history: Vec<KnownAndroidDevice>,
     pub android_session_active: bool,
     pub android_session_device: String,
+    pub android_paused_for_bluetooth: bool,
+    pub android_bluetooth_device: String,
     pub android_installing: bool,
     pub android_starting: bool,
     pub firewall_kind: String,
@@ -165,6 +167,16 @@ impl GuiSnapshot {
         let cfg = lock_or_recover(&controller.config).clone();
         let st = lock_or_recover(&controller.state).clone();
         let web_st = controller.web_broadcast_status();
+        let android_st = controller.android_session.status();
+        let android_paused_for_bluetooth = android_st
+            .get("paused_for_bluetooth")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let android_bluetooth_device = android_st
+            .get("bluetooth_device")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let trusted_peers = redact_trusted_peers(controller.trusted_peers());
         let pending_pair_requests = controller.pending_pair_requests();
         let mut paired_ids: HashSet<String> = st.paired_peers.keys().cloned().collect();
@@ -215,6 +227,8 @@ impl GuiSnapshot {
             android_history: parse_android_history(controller.android_history()),
             android_session_active: st.android_active,
             android_session_device: st.android_model,
+            android_paused_for_bluetooth,
+            android_bluetooth_device,
             android_installing: false,
             android_starting: false,
             firewall_kind: "none".to_string(),
@@ -448,6 +462,8 @@ pub(super) struct RefreshUpdate {
     android_history: Vec<KnownAndroidDevice>,
     android_session_active: bool,
     android_session_device: String,
+    android_paused_for_bluetooth: bool,
+    android_bluetooth_device: String,
     listener_security: String,
     paired_peer_count: usize,
     trusted_peers: Vec<TrustedPeer>,
@@ -593,6 +609,15 @@ impl RefreshUpdate {
             .unwrap_or(false);
         let android_session_device = and_obj
             .and_then(|a| a.get("device_name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let android_paused_for_bluetooth = and_obj
+            .and_then(|a| a.get("paused_for_bluetooth"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let android_bluetooth_device = and_obj
+            .and_then(|a| a.get("bluetooth_device"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
@@ -846,6 +871,8 @@ impl RefreshUpdate {
             android_history,
             android_session_active,
             android_session_device,
+            android_paused_for_bluetooth,
+            android_bluetooth_device,
             listener_security,
             paired_peer_count: paired_ids.len(),
             trusted_peers,
@@ -905,6 +932,9 @@ impl RefreshUpdate {
             || guard.dropped_frames != self.dropped_frames
             || guard.android_session_active != self.android_session_active
             || guard.android_session_device != self.android_session_device
+            || guard.android_paused_for_bluetooth != self.android_paused_for_bluetooth
+            || guard.android_bluetooth_device != self.android_bluetooth_device
+            || guard.config.android.bluetooth_policy != self.config.android.bluetooth_policy
             || guard.listener_security != self.listener_security
             || guard.paired_peer_count != self.paired_peer_count
             || guard.trusted_peers.len() != self.trusted_peers.len()
@@ -981,6 +1011,8 @@ impl RefreshUpdate {
         }
         guard.android_session_active = self.android_session_active;
         guard.android_session_device = self.android_session_device;
+        guard.android_paused_for_bluetooth = self.android_paused_for_bluetooth;
+        guard.android_bluetooth_device = self.android_bluetooth_device;
         guard.listener_security = self.listener_security;
         guard.paired_peer_count = self.paired_peer_count;
         guard.trusted_peers = self.trusted_peers;
@@ -1272,5 +1304,58 @@ mod tests {
         );
         assert!(update_live.web_keep_local);
         assert!(update_live.web_token_required);
+    }
+
+    #[test]
+    fn test_android_bluetooth_pause_snapshot_hydration_and_idempotency() {
+        let cfg = Config::default();
+        let st = State::default();
+        let status_json = serde_json::json!({
+            "android": {
+                "active": false,
+                "paused_for_bluetooth": true,
+                "paused_reason": "bluetooth",
+                "bluetooth_device": "Redmi Buds 6 Pro",
+                "device_name": "Xiaomi 2211133G"
+            }
+        });
+
+        let update = RefreshUpdate::from_status(
+            true,
+            cfg.clone(),
+            st.clone(),
+            empty_telemetry(),
+            &status_json,
+            Vec::new(),
+            &[],
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut guard = GuiSnapshot::from_controller(&Controller::new(
+            Some(cfg.clone()),
+            Some(st.clone()),
+            None,
+            None,
+            None,
+            false,
+        ));
+        assert!(!guard.android_paused_for_bluetooth);
+        assert!(update.apply_to(&mut guard, false));
+        assert!(guard.android_paused_for_bluetooth);
+        assert_eq!(guard.android_bluetooth_device, "Redmi Buds 6 Pro");
+        assert_eq!(guard.android_session_device, "Xiaomi 2211133G");
+
+        let update_same = RefreshUpdate::from_status(
+            true,
+            cfg,
+            st,
+            empty_telemetry(),
+            &status_json,
+            Vec::new(),
+            &[],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(!update_same.apply_to(&mut guard, false));
     }
 }

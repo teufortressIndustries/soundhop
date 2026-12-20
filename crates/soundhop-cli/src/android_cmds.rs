@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use soundhop_core::android::is_bluetooth_affected_source;
 use soundhop_core::controller::Controller;
-use soundhop_core::util::{install_signal_handlers, signal_stop_requested};
+use soundhop_core::util::{install_signal_handlers, lock_or_recover, notify, signal_stop_requested};
 #[cfg(feature = "gui")]
 use soundhop_gui::open_android_wizard;
 
@@ -269,6 +270,19 @@ pub fn handle_android(controller: &Arc<Controller>, args: &AndroidArgs, json_out
                     Some(Ok(resp)) => {
                         if json_out {
                             print_json(resp.get("session").unwrap_or(&resp));
+                        } else if resp
+                            .get("paused_for_bluetooth")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            let bt_label = resp
+                                .get("bluetooth_device")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Bluetooth headphones");
+                            info(&format!(
+                                "Android audio paused — {bt_label} is connected to {dev_name}. Audio will resume automatically when Bluetooth disconnects."
+                            ));
                         } else {
                             ok(&format!(
                                 "Started Android audio stream from {dev_name} (codec={codec}, source={source}, as_mic={})",
@@ -290,46 +304,242 @@ pub fn handle_android(controller: &Arc<Controller>, args: &AndroidArgs, json_out
                     }
                 };
             }
-            match controller.android_session.start(
-                &serial,
-                &dev_name,
-                Some(&codec),
-                Some(&source),
-                args.as_mic,
-                Some(args.buffer),
-                Some(br),
-                false,
-            ) {
-                Ok(st) => {
-                    if json_out {
-                        print_json(&st);
-                    } else {
-                        ok(&format!(
-                            "Started Android audio stream from {dev_name} (codec={codec}, source={source}, as_mic={})",
-                            args.as_mic
-                        ));
-                    }
-                    install_signal_handlers();
-                    if !json_out {
-                        info("Streaming in foreground. Press Ctrl-C to stop...");
-                    }
-                    while controller.android_session.is_active() {
-                        if signal_stop_requested() {
-                            let _ = controller.android_session.stop();
-                            if !json_out {
-                                ok("Stopped Android audio capture session.");
+            let bt_policy = lock_or_recover(&controller.config)
+                .android
+                .bluetooth_policy
+                .clone();
+            let bt_affected = is_bluetooth_affected_source(&source, args.as_mic)
+                && bt_policy != "ignore";
+            let notify_allowed = !json_out && controller.should_notify(None);
+            let mut paused_for_bt = false;
+            let mut bt_notify_only_warned = false;
+
+            if bt_affected {
+                if let Ok(bt) = controller.android_manager.get_bluetooth_audio_state(&serial) {
+                    if bt.connected {
+                        let bt_label = bt.display_label();
+                        match bt_policy.as_str() {
+                            "pause_and_resume" => {
+                                let st = controller.android_session.set_paused_for_bluetooth(
+                                    &serial,
+                                    &dev_name,
+                                    &codec,
+                                    &source,
+                                    &bt_label,
+                                    &bt.profile,
+                                );
+                                paused_for_bt = true;
+                                let msg = format!(
+                                    "Phone audio paused — {bt_label} connected to {dev_name}. Will resume when Bluetooth disconnects."
+                                );
+                                if json_out {
+                                    print_json(&st);
+                                } else {
+                                    info(&msg);
+                                }
+                                if notify_allowed {
+                                    notify("SoundHop", &msg, "normal");
+                                }
                             }
-                            break;
+                            "stop" => {
+                                let err = format!(
+                                    "Bluetooth audio ({bt_label}) is connected to {dev_name}. Disconnect Bluetooth or switch Capture From to App Playback."
+                                );
+                                if notify_allowed {
+                                    notify("SoundHop", &err, "normal");
+                                }
+                                emit_error(&err, json_out);
+                                return 1;
+                            }
+                            "notify_only" => {
+                                bt_notify_only_warned = true;
+                                let msg = format!(
+                                    "{bt_label} connected to {dev_name} — PC audio will stop while Bluetooth is active."
+                                );
+                                if !json_out {
+                                    info(&msg);
+                                }
+                                if notify_allowed {
+                                    notify("SoundHop", &msg, "normal");
+                                }
+                            }
+                            _ => {}
                         }
-                        thread::sleep(Duration::from_millis(250));
                     }
-                    0
-                }
-                Err(e) => {
-                    emit_error(&format!("Failed to start Android stream: {e}"), json_out);
-                    1
                 }
             }
+
+            if !paused_for_bt {
+                match controller.android_session.start(
+                    &serial,
+                    &dev_name,
+                    Some(&codec),
+                    Some(&source),
+                    args.as_mic,
+                    Some(args.buffer),
+                    Some(br),
+                    false,
+                ) {
+                    Ok(st) => {
+                        if json_out {
+                            print_json(&st);
+                        } else {
+                            ok(&format!(
+                                "Started Android audio stream from {dev_name} (codec={codec}, source={source}, as_mic={})",
+                                args.as_mic
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        emit_error(&format!("Failed to start Android stream: {e}"), json_out);
+                        return 1;
+                    }
+                }
+            }
+
+            install_signal_handlers();
+            if !json_out {
+                info("Streaming in foreground. Press Ctrl-C to stop...");
+            }
+            const BT_POLL_INTERVAL: Duration = Duration::from_secs(4);
+            const BT_RESUME_DEBOUNCE: Duration = Duration::from_millis(1500);
+            let mut last_bt_check = Instant::now();
+            let mut bt_disconnected_since: Option<Instant> = None;
+
+            while controller.android_session.is_active()
+                || controller.android_session.is_paused_for_bluetooth()
+            {
+                if signal_stop_requested() {
+                    let _ = controller.android_session.stop();
+                    if !json_out {
+                        ok("Stopped Android audio capture session.");
+                    }
+                    break;
+                }
+                if bt_affected {
+                    let poll_due = last_bt_check.elapsed() >= BT_POLL_INTERVAL
+                        || bt_disconnected_since
+                            .is_some_and(|since| since.elapsed() >= BT_RESUME_DEBOUNCE);
+                    if poll_due {
+                        last_bt_check = Instant::now();
+                        match controller.android_manager.get_bluetooth_audio_state(&serial) {
+                            Ok(bt) if bt.connected => {
+                                bt_disconnected_since = None;
+                                let bt_label = bt.display_label();
+                                if controller.android_session.is_paused_for_bluetooth() {
+                                    controller
+                                        .android_session
+                                        .update_bluetooth_device(&bt_label, &bt.profile);
+                                } else {
+                                    match bt_policy.as_str() {
+                                        "pause_and_resume" => {
+                                            controller.android_session.set_paused_for_bluetooth(
+                                                &serial,
+                                                &dev_name,
+                                                &codec,
+                                                &source,
+                                                &bt_label,
+                                                &bt.profile,
+                                            );
+                                            let msg = format!(
+                                                "Phone audio paused — {bt_label} connected to {dev_name}. Will resume when Bluetooth disconnects."
+                                            );
+                                            if !json_out {
+                                                info(&msg);
+                                            }
+                                            if notify_allowed {
+                                                notify("SoundHop", &msg, "normal");
+                                            }
+                                        }
+                                        "stop" => {
+                                            let _ = controller.android_session.stop();
+                                            let msg = format!(
+                                                "Phone audio stopped — {bt_label} connected to {dev_name}."
+                                            );
+                                            if !json_out {
+                                                info(&msg);
+                                            }
+                                            if notify_allowed {
+                                                notify("SoundHop", &msg, "normal");
+                                            }
+                                            break;
+                                        }
+                                        "notify_only" => {
+                                            controller
+                                                .android_session
+                                                .update_bluetooth_device(&bt_label, &bt.profile);
+                                            if !bt_notify_only_warned {
+                                                bt_notify_only_warned = true;
+                                                let msg = format!(
+                                                    "{bt_label} connected to {dev_name} — PC audio will stop while Bluetooth is active."
+                                                );
+                                                if !json_out {
+                                                    info(&msg);
+                                                }
+                                                if notify_allowed {
+                                                    notify("SoundHop", &msg, "normal");
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            Ok(_) => {
+                                bt_notify_only_warned = false;
+                                if controller.android_session.is_paused_for_bluetooth() {
+                                    let since =
+                                        *bt_disconnected_since.get_or_insert_with(Instant::now);
+                                    if since.elapsed() >= BT_RESUME_DEBOUNCE {
+                                        bt_disconnected_since = None;
+                                        match controller.android_session.start(
+                                            &serial,
+                                            &dev_name,
+                                            Some(&codec),
+                                            Some(&source),
+                                            args.as_mic,
+                                            Some(args.buffer),
+                                            Some(br),
+                                            false,
+                                        ) {
+                                            Ok(_) => {
+                                                let msg = format!(
+                                                    "Phone audio resumed from {dev_name} — Bluetooth disconnected."
+                                                );
+                                                if !json_out {
+                                                    ok(&msg);
+                                                }
+                                                if notify_allowed {
+                                                    notify("SoundHop", &msg, "normal");
+                                                }
+                                            }
+                                            Err(e) => {
+                                                controller.android_session.clear_bluetooth_pause();
+                                                emit_error(
+                                                    &format!(
+                                                        "Failed to resume Android stream: {e}"
+                                                    ),
+                                                    json_out,
+                                                );
+                                                return 1;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    controller
+                                        .android_session
+                                        .update_bluetooth_device("", "");
+                                }
+                            }
+                            Err(_) => {
+                                // Ignore transient ADB errors; do not falsely resume.
+                            }
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+            0
         }
         "stop" => {
             if let Some(ipc_res) = try_ipc(
@@ -403,6 +613,15 @@ pub fn handle_android(controller: &Arc<Controller>, args: &AndroidArgs, json_out
                     .get("active")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let paused_bt = sess
+                    .get("paused_for_bluetooth")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let bt_device = sess
+                    .get("bluetooth_device")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Bluetooth headphones");
                 if active {
                     ok(&format!(
                         "Active Stream: {} (codec={}, source={}, as_mic={})",
@@ -414,6 +633,13 @@ pub fn handle_android(controller: &Arc<Controller>, args: &AndroidArgs, json_out
                         sess.get("as_mic")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false)
+                    ));
+                } else if paused_bt {
+                    info(&format!(
+                        "Paused (Bluetooth: {bt_device}): {} — will resume automatically when Bluetooth disconnects.",
+                        sess.get("device_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
                     ));
                 } else {
                     info("Active Stream: None");

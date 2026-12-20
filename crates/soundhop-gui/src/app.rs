@@ -329,6 +329,14 @@ impl eframe::App for ControlCenterApp {
                     if snap.android_session_active {
                         pill_badge(ui, "Phone Audio Live", pal.success, pal.success_soft);
                         ui.add_space(4.0);
+                    } else if snap.android_paused_for_bluetooth {
+                        pill_badge(
+                            ui,
+                            "Phone Audio Paused (BT)",
+                            pal.warning,
+                            pal.warning_soft,
+                        );
+                        ui.add_space(4.0);
                     }
                     if snap.connected {
                         pill_badge(

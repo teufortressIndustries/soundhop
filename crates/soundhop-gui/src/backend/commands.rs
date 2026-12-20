@@ -97,6 +97,7 @@ pub enum GuiCommand {
         as_mic: bool,
     },
     AndroidStop,
+    AndroidResume,
     StartWebBroadcast {
         keep_local: bool,
     },
@@ -249,6 +250,7 @@ impl WorkerState {
                 as_mic,
             ),
             GuiCommand::AndroidStop => self.handle_android_stop(),
+            GuiCommand::AndroidResume => self.handle_android_resume(),
             GuiCommand::StartWebBroadcast { keep_local } => {
                 self.handle_start_web_broadcast(keep_local)
             }

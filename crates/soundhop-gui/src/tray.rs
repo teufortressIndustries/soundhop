@@ -228,10 +228,23 @@ pub fn build_tray_menu(controller: &Controller, peers: &[Peer]) -> Menu {
     let st = lock_or_recover(&controller.state).clone();
     let cfg = lock_or_recover(&controller.config).clone();
     let streams = controller.list_apps();
-    let and_running = controller.android_session.is_active();
+    let and_st = controller.android_session.status();
+    let and_running = and_st
+        .get("active")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let and_paused_bt = and_st
+        .get("paused_for_bluetooth")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let and_bt_device = and_st
+        .get("bluetooth_device")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let pending_pair_requests = controller.pending_pair_requests();
     let web_status = controller.web_broadcast_status();
-    let snap = TrayMenuSnapshot::from_parts_with_web(
+    let mut snap = TrayMenuSnapshot::from_parts_with_web(
         peers.to_vec(),
         streams,
         st,
@@ -240,6 +253,7 @@ pub fn build_tray_menu(controller: &Controller, peers: &[Peer]) -> Menu {
         pending_pair_requests,
         web_status,
     );
+    snap.set_android_bluetooth_pause(and_paused_bt, and_bt_device);
     build_tray_menu_from_snapshot(&snap)
 }
 
@@ -260,6 +274,8 @@ struct TrayMenuSnapshot {
     mic_direction: String,
     routed_apps_lower: HashSet<String>,
     android_active: bool,
+    android_paused_for_bluetooth: bool,
+    android_bluetooth_device: String,
     pending_pair_requests: Vec<PendingPairRequest>,
     web_broadcast_active: bool,
     web_urls: Vec<String>,
@@ -348,6 +364,7 @@ impl TrayMenuSnapshot {
             mic_active,
             &st.mic_direction,
             android_active,
+            false,
             &pending_pair_requests,
             web_broadcast_active,
             web_client_count,
@@ -369,6 +386,8 @@ impl TrayMenuSnapshot {
             mic_direction: st.mic_direction,
             routed_apps_lower,
             android_active,
+            android_paused_for_bluetooth: false,
+            android_bluetooth_device: String::new(),
             pending_pair_requests,
             web_broadcast_active,
             web_urls,
@@ -377,6 +396,35 @@ impl TrayMenuSnapshot {
             badge,
             signature,
         }
+    }
+
+    fn set_android_bluetooth_pause(&mut self, paused: bool, bt_device: String) {
+        self.android_paused_for_bluetooth = paused;
+        self.android_bluetooth_device = bt_device;
+        let primary_web = self
+            .web_urls
+            .first()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.web_localhost_url.as_str());
+        self.signature = compute_menu_signature(
+            &self.peers,
+            &self.streams,
+            &self.connected_peer,
+            &self.connected_name,
+            &self.multiroom_peer_ids,
+            self.sharing_enabled,
+            self.auto_enabled,
+            self.keep_local,
+            self.mic_active,
+            &self.mic_direction,
+            self.android_active,
+            self.android_paused_for_bluetooth,
+            &self.pending_pair_requests,
+            self.web_broadcast_active,
+            self.web_client_count,
+            primary_web,
+        );
     }
 }
 
@@ -685,6 +733,17 @@ fn build_tray_menu_from_snapshot(snap: &TrayMenuSnapshot) -> Menu {
         let and_stop =
             MenuItem::with_id(MenuId::new("android_stop"), "Stop Phone Audio", true, None);
         let _ = menu.append(&and_stop);
+    } else if snap.android_paused_for_bluetooth {
+        let paused_item = MenuItem::with_id(
+            MenuId::new("noop_android_paused_bt"),
+            "Phone Audio: Paused (Bluetooth)",
+            false,
+            None,
+        );
+        let _ = menu.append(&paused_item);
+        let and_stop =
+            MenuItem::with_id(MenuId::new("android_stop"), "Stop Phone Audio", true, None);
+        let _ = menu.append(&and_stop);
     }
 
     let _ = menu.append(&PredefinedMenuItem::separator());
@@ -738,6 +797,8 @@ fn format_tray_tooltip(snap: &TrayMenuSnapshot) -> String {
         }
     } else if snap.android_active {
         format!("SoundHop — Receiving phone audio{web_suffix}")
+    } else if snap.android_paused_for_bluetooth {
+        "SoundHop — Phone audio paused (Bluetooth)".to_string()
     } else if snap.web_broadcast_active {
         let listeners = snap.web_client_count;
         let noun = if listeners == 1 {
@@ -901,6 +962,17 @@ fn collect_tray_snapshot(daemon: &Daemon) -> TrayMenuSnapshot {
                 .and_then(|a| a.get("active"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let android_paused_for_bluetooth = st_json
+                .get("android")
+                .and_then(|a| a.get("paused_for_bluetooth"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let android_bluetooth_device = st_json
+                .get("android")
+                .and_then(|a| a.get("bluetooth_device"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let wb = st_json.get("web_broadcast").filter(|w| !w.is_null());
             let web_broadcast_active = wb
                 .and_then(|w| w.get("active"))
@@ -968,6 +1040,7 @@ fn collect_tray_snapshot(daemon: &Daemon) -> TrayMenuSnapshot {
                 mic_active,
                 &mic_direction,
                 android_active,
+                android_paused_for_bluetooth,
                 &pending_pair_requests,
                 web_broadcast_active,
                 web_client_count,
@@ -989,6 +1062,8 @@ fn collect_tray_snapshot(daemon: &Daemon) -> TrayMenuSnapshot {
                 mic_direction,
                 routed_apps_lower,
                 android_active,
+                android_paused_for_bluetooth,
+                android_bluetooth_device,
                 pending_pair_requests,
                 web_broadcast_active,
                 web_urls,
@@ -1004,10 +1079,23 @@ fn collect_tray_snapshot(daemon: &Daemon) -> TrayMenuSnapshot {
     let st = lock_or_recover(&ctrl.state).clone();
     let cfg = lock_or_recover(&ctrl.config).clone();
     let streams = ctrl.list_apps();
-    let and_running = ctrl.android_session.is_active();
+    let and_st = ctrl.android_session.status();
+    let and_running = and_st
+        .get("active")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let and_paused_bt = and_st
+        .get("paused_for_bluetooth")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let and_bt_device = and_st
+        .get("bluetooth_device")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let pending_pair_requests = ctrl.pending_pair_requests();
     let web_status = ctrl.web_broadcast_status();
-    TrayMenuSnapshot::from_parts_with_web(
+    let mut snap = TrayMenuSnapshot::from_parts_with_web(
         peers,
         streams,
         st,
@@ -1015,7 +1103,9 @@ fn collect_tray_snapshot(daemon: &Daemon) -> TrayMenuSnapshot {
         and_running,
         pending_pair_requests,
         web_status,
-    )
+    );
+    snap.set_android_bluetooth_pause(and_paused_bt, and_bt_device);
+    snap
 }
 
 fn handle_menu_action(
@@ -1614,6 +1704,7 @@ fn compute_menu_signature(
     mic_active: bool,
     mic_direction: &str,
     android_active: bool,
+    android_paused_for_bluetooth: bool,
     pending_pair_requests: &[PendingPairRequest],
     web_broadcast_active: bool,
     web_client_count: usize,
@@ -1643,7 +1734,7 @@ fn compute_menu_signature(
         .map(|r| format!("{}:{}", r.request_id, r.sas_code))
         .collect();
     format!(
-        "peers={}|apps={}|conn={}|cname={}|multi={}|share={}|auto={}|keep={}|mic_on={}|mic={}|and={}|pair={}|web={}:{}:{}",
+        "peers={}|apps={}|conn={}|cname={}|multi={}|share={}|auto={}|keep={}|mic_on={}|mic={}|and={}:{}|pair={}|web={}:{}:{}",
         peer_sig.join(","),
         app_sig.join(","),
         connected_peer,
@@ -1655,6 +1746,7 @@ fn compute_menu_signature(
         mic_active,
         mic_direction,
         android_active,
+        android_paused_for_bluetooth,
         pair_sig.join(","),
         web_broadcast_active,
         web_client_count,
@@ -1920,14 +2012,29 @@ pub fn run_tray(verbose: bool) -> Result<i32, String> {
     let ctrl = Arc::clone(&daemon.controller);
     let initial_st = lock_or_recover(&ctrl.state).clone();
     let initial_cfg = lock_or_recover(&ctrl.config).clone();
-    let initial_snap = TrayMenuSnapshot::from_parts_with_web(
+    let initial_and = ctrl.android_session.status();
+    let mut initial_snap = TrayMenuSnapshot::from_parts_with_web(
         Vec::new(),
         Vec::new(),
         initial_st,
         initial_cfg,
-        ctrl.android_session.is_active(),
+        initial_and
+            .get("active")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         ctrl.pending_pair_requests(),
         ctrl.web_broadcast_status(),
+    );
+    initial_snap.set_android_bluetooth_pause(
+        initial_and
+            .get("paused_for_bluetooth")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        initial_and
+            .get("bluetooth_device")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
     );
     let initial_icon = build_tray_icon(initial_snap.badge);
     let initial_menu = build_tray_menu_from_snapshot(&initial_snap);
@@ -2098,6 +2205,7 @@ mod tests {
             false,
             "",
             false,
+            false,
             &[],
             false,
             0,
@@ -2120,6 +2228,7 @@ mod tests {
             false,
             "",
             false,
+            false,
             &[],
             false,
             0,
@@ -2137,6 +2246,25 @@ mod tests {
             false,
             "",
             true,
+            false,
+            &[],
+            false,
+            0,
+            "",
+        );
+        let s4 = compute_menu_signature(
+            &[],
+            &[],
+            "",
+            "",
+            &[],
+            false,
+            false,
+            false,
+            false,
+            "",
+            false,
+            true,
             &[],
             false,
             0,
@@ -2144,6 +2272,7 @@ mod tests {
         );
         assert_ne!(s1, s2);
         assert_ne!(s1, s3);
+        assert_ne!(s1, s4);
     }
 
     #[test]
@@ -2159,6 +2288,7 @@ mod tests {
             false,
             false,
             "send",
+            false,
             false,
             &[],
             false,
@@ -2177,6 +2307,7 @@ mod tests {
             false,
             false,
             "send",
+            false,
             false,
             &[],
             false,
@@ -2198,6 +2329,7 @@ mod tests {
             true,
             "send",
             false,
+            false,
             &[],
             false,
             0,
@@ -2217,6 +2349,7 @@ mod tests {
             false,
             false,
             "send",
+            false,
             false,
             &[],
             false,

@@ -56,6 +56,17 @@ pub const VALID_AUDIO_PROFILES: &[&str] = &[
     "pcm-lossless",
 ];
 
+/// Valid values for `android.bluetooth_policy`.
+pub const VALID_ANDROID_BLUETOOTH_POLICIES: &[&str] =
+    &["pause_and_resume", "notify_only", "stop", "ignore"];
+
+/// Default action when Bluetooth headphones connect during Android "All Phone Audio" (`output`) capture.
+pub const DEFAULT_ANDROID_BLUETOOTH_POLICY: &str = "pause_and_resume";
+
+fn default_android_bluetooth_policy() -> String {
+    DEFAULT_ANDROID_BLUETOOTH_POLICY.to_string()
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("{0}")]
@@ -294,6 +305,8 @@ pub struct AndroidConfig {
     pub auto_reconnect: bool,
     pub mdns_discovery: bool,
     pub last_serial: String,
+    #[serde(default = "default_android_bluetooth_policy")]
+    pub bluetooth_policy: String,
 }
 
 impl Default for AndroidConfig {
@@ -310,6 +323,7 @@ impl Default for AndroidConfig {
             auto_reconnect: true,
             mdns_discovery: true,
             last_serial: String::new(),
+            bluetooth_policy: default_android_bluetooth_policy(),
         }
     }
 }
@@ -474,6 +488,8 @@ impl Config {
         self.android.buffer_ms = self.android.buffer_ms.max(10);
         self.android.bit_rate = self.android.bit_rate.max(16_000);
         self.android.last_serial = self.android.last_serial.trim().to_string();
+        self.android.bluetooth_policy =
+            normalize_android_bluetooth_policy(&self.android.bluetooth_policy)?;
 
         let theme = self.ui.theme.trim().to_lowercase();
         self.ui.theme = match theme.as_str() {
@@ -690,6 +706,21 @@ pub fn normalize_audio_profile(raw: &str) -> Result<String, ConfigError> {
         Err(ConfigError::Invalid(format!(
             "audio.profile must be one of {}",
             VALID_AUDIO_PROFILES.join(", ")
+        )))
+    }
+}
+
+pub fn normalize_android_bluetooth_policy(raw: &str) -> Result<String, ConfigError> {
+    let lower = raw.trim().to_lowercase();
+    if lower.is_empty() {
+        return Ok(DEFAULT_ANDROID_BLUETOOTH_POLICY.to_string());
+    }
+    if VALID_ANDROID_BLUETOOTH_POLICIES.contains(&lower.as_str()) {
+        Ok(lower)
+    } else {
+        Err(ConfigError::Invalid(format!(
+            "android.bluetooth_policy must be one of {}",
+            VALID_ANDROID_BLUETOOTH_POLICIES.join(", ")
         )))
     }
 }
@@ -950,5 +981,35 @@ mod tests {
         assert!(!reloaded.sharing.web_keep_local);
         assert!(reloaded.sharing.web_adb_reverse);
         assert_eq!(reloaded.sharing.web_max_clients, 32);
+    }
+
+    #[test]
+    fn test_android_bluetooth_policy_default_backwards_compat_and_validation() {
+        let default_cfg = Config::default();
+        assert_eq!(
+            default_cfg.android.bluetooth_policy,
+            DEFAULT_ANDROID_BLUETOOTH_POLICY
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_file = dir.path().join("legacy_android.toml");
+        fs::write(&legacy_file, "[android]\ndefault_source = \"output\"\n").unwrap();
+        let mut loaded = Config::load(Some(&legacy_file)).unwrap();
+        assert_eq!(loaded.android.bluetooth_policy, "pause_and_resume");
+
+        for policy in VALID_ANDROID_BLUETOOTH_POLICIES {
+            loaded
+                .set_dotted("android.bluetooth_policy", &policy.to_uppercase())
+                .unwrap();
+            assert_eq!(loaded.android.bluetooth_policy, *policy);
+        }
+
+        loaded.android.bluetooth_policy = "   ".to_string();
+        loaded.normalize().unwrap();
+        assert_eq!(loaded.android.bluetooth_policy, "pause_and_resume");
+
+        assert!(loaded
+            .set_dotted("android.bluetooth_policy", "invalid_policy")
+            .is_err());
     }
 }

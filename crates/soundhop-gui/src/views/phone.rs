@@ -22,6 +22,7 @@ pub struct PhoneViewState {
     pub buffer_ms: u32,
     pub duplicate: bool,
     pub as_mic: bool,
+    pub bluetooth_policy: String,
     initialized: bool,
 }
 
@@ -36,6 +37,7 @@ impl Default for PhoneViewState {
             buffer_ms: 50,
             duplicate: false,
             as_mic: false,
+            bluetooth_policy: "pause_and_resume".to_string(),
             initialized: false,
         }
     }
@@ -48,6 +50,7 @@ impl PhoneViewState {
             self.source = snap.config.android.default_source.clone();
             self.buffer_ms = snap.config.android.buffer_ms;
             self.duplicate = snap.config.android.duplicate_audio;
+            self.bluetooth_policy = snap.config.android.bluetooth_policy.clone();
             if let Some(first) = snap.android_devices.first() {
                 self.selected_serial = first.serial.clone();
             }
@@ -208,6 +211,48 @@ pub fn render(
             });
         });
         ui.add_space(12.0);
+    } else if snap.android_paused_for_bluetooth {
+        card(ui, pal, Some(pal.warning), |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Paused — Bluetooth Active")
+                                .color(pal.text)
+                                .size(15.5)
+                                .strong(),
+                        );
+                        pill_badge(ui, "Bluetooth", pal.warning, pal.warning_soft);
+                    });
+                    let bt_label = if snap.android_bluetooth_device.is_empty() {
+                        "Bluetooth headphones"
+                    } else {
+                        &snap.android_bluetooth_device
+                    };
+                    let phone_label = if snap.android_session_device.is_empty() {
+                        "your Android device"
+                    } else {
+                        &snap.android_session_device
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{bt_label} is connected to {phone_label}. Phone audio will resume automatically when Bluetooth disconnects. Switch Capture From to App Playback to capture while using Bluetooth."
+                        ))
+                        .color(pal.text_muted)
+                        .size(12.0),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if danger_button(ui, pal, "Stop").clicked() {
+                        backend.send(GuiCommand::AndroidStop);
+                    }
+                    if secondary_button(ui, pal, "Check & Resume").clicked() {
+                        backend.send(GuiCommand::AndroidResume);
+                    }
+                });
+            });
+        });
+        ui.add_space(12.0);
     }
 
     // 3. Connected Phone Cards or Friendly Guide
@@ -327,7 +372,10 @@ pub fn render(
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !snap.android_session_active && dev.is_ready() {
+                        if !snap.android_session_active
+                            && !snap.android_paused_for_bluetooth
+                            && dev.is_ready()
+                        {
                             let can_start = snap.android_tools.ready() && !snap.android_starting;
                             ui.add_enabled_ui(can_start, |ui| {
                                 let label = if snap.android_starting {
@@ -686,6 +734,48 @@ pub fn render(
                         backend.send(GuiCommand::SaveConfigPatch {
                             patch: serde_json::json!({
                                 "android": { "buffer_ms": state.buffer_ms }
+                            }),
+                            toast: None,
+                        });
+                    }
+                    ui.end_row();
+
+                    ui.label(RichText::new("Bluetooth Headphones").color(pal.text_secondary));
+                    let prev_bt_policy = state.bluetooth_policy.clone();
+                    let bt_label = match state.bluetooth_policy.as_str() {
+                        "notify_only" => "Notify Only",
+                        "stop" => "Stop Session",
+                        "ignore" => "Ignore",
+                        _ => "Pause & Auto-Resume (Recommended)",
+                    };
+                    egui::ComboBox::from_id_salt("phone_bt_policy_combo")
+                        .selected_text(bt_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut state.bluetooth_policy,
+                                "pause_and_resume".to_string(),
+                                "Pause & Auto-Resume (Recommended)",
+                            );
+                            ui.selectable_value(
+                                &mut state.bluetooth_policy,
+                                "notify_only".to_string(),
+                                "Notify Only",
+                            );
+                            ui.selectable_value(
+                                &mut state.bluetooth_policy,
+                                "stop".to_string(),
+                                "Stop Session",
+                            );
+                            ui.selectable_value(
+                                &mut state.bluetooth_policy,
+                                "ignore".to_string(),
+                                "Ignore",
+                            );
+                        });
+                    if state.bluetooth_policy != prev_bt_policy {
+                        backend.send(GuiCommand::SaveConfigPatch {
+                            patch: serde_json::json!({
+                                "android": { "bluetooth_policy": state.bluetooth_policy }
                             }),
                             toast: None,
                         });

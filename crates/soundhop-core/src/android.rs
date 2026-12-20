@@ -138,6 +138,223 @@ pub struct WifiSwitchOutcome {
     pub manufacturer: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BluetoothAudioState {
+    pub connected: bool,
+    pub device_name: String,
+    pub profile: String,
+}
+
+impl BluetoothAudioState {
+    pub fn display_label(&self) -> String {
+        let trimmed = self.device_name.trim();
+        if trimmed.is_empty() {
+            "Bluetooth headphones".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+/// Returns `true` when the given Android audio capture source is affected by Bluetooth
+/// headphone preemption (`output` / "All Phone Audio", which uses `REMOTE_SUBMIX`).
+/// `playback` ("App Playback") and `mic*` / `as_mic` sessions are unaffected.
+pub fn is_bluetooth_affected_source(source: &str, as_mic: bool) -> bool {
+    !as_mic && {
+        let s = source.trim();
+        s.is_empty() || s.eq_ignore_ascii_case("output")
+    }
+}
+
+fn is_bt_media_output_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "bt_a2dp"
+            | "bt_a2dp_hp"
+            | "bt_a2dp_spk"
+            | "ble_headset"
+            | "ble_speaker"
+            | "ble_broadcast"
+            | "hearing_aid"
+    )
+}
+
+fn is_bt_stream_route_type(kind: &str) -> bool {
+    is_bt_media_output_type(kind) || matches!(kind, "bt_sco" | "bt_sco_hs" | "bt_sco_carkit")
+}
+
+/// Parse `adb shell dumpsys audio` output to detect connected/active Bluetooth audio output devices.
+///
+/// Ignores permanent placeholder SCO entries (e.g. `type:0x10 (bt_sco) ... addr:XX:XX:XX:XX:00:00`)
+/// and input devices (`type & 0x8000_0000 != 0`) inside `Connected devices:`.
+pub fn parse_dumpsys_audio_bluetooth(output: &str) -> BluetoothAudioState {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        ConnectedDevices,
+        ApmConnectedDevice,
+        StreamMusic,
+    }
+
+    let mut section = Section::None;
+    let mut connected = false;
+    let mut device_name = String::new();
+    let mut profile = String::new();
+    let mut active_comm_name = String::new();
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+
+        if trimmed == "Connected devices:" {
+            section = Section::ConnectedDevices;
+            continue;
+        }
+        if trimmed == "APM Connected device (A2DP sink only):" {
+            section = Section::ApmConnectedDevice;
+            continue;
+        }
+        if trimmed == "- STREAM_MUSIC:" || trimmed.starts_with("- STREAM_MUSIC (") {
+            section = Section::StreamMusic;
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("Active communication device:") {
+            let rest_lower = rest.to_ascii_lowercase();
+            if rest_lower.contains("role:output") {
+                if let Some(type_pos) = rest.find("type:") {
+                    let after_type = &rest[type_pos + 5..];
+                    let kind = after_type
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if is_bt_stream_route_type(&kind) {
+                        if let Some(name_pos) = rest.find("name:") {
+                            let after_name = &rest[name_pos + 5..];
+                            let end_pos = after_name
+                                .find(" profiles:")
+                                .or_else(|| after_name.find(" addr:"))
+                                .unwrap_or(after_name.len());
+                            let candidate = after_name[..end_pos].trim();
+                            if !candidate.is_empty() {
+                                active_comm_name = candidate.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        match section {
+            Section::ConnectedDevices => {
+                if trimmed.is_empty() || !trimmed.starts_with('[') {
+                    section = Section::None;
+                    continue;
+                }
+                if !trimmed.starts_with("[DeviceInfo:") {
+                    continue;
+                }
+                let Some(type_pos) = trimmed.find("type:0x") else {
+                    continue;
+                };
+                let after_hex = &trimmed[type_pos + 7..];
+                let hex_end = after_hex
+                    .find(|c: char| !c.is_ascii_hexdigit())
+                    .unwrap_or(after_hex.len());
+                let hex_str = &after_hex[..hex_end];
+                if let Ok(code) = u32::from_str_radix(hex_str, 16) {
+                    if code & 0x8000_0000 != 0 {
+                        // Input device (e.g., 0x80000008 bt_sco_hs mic) — ignore.
+                        continue;
+                    }
+                }
+                let after_code = &after_hex[hex_end..];
+                let Some(lp) = after_code.find('(') else {
+                    continue;
+                };
+                let Some(rp) = after_code[lp + 1..].find(')') else {
+                    continue;
+                };
+                let kind = after_code[lp + 1..lp + 1 + rp].trim().to_ascii_lowercase();
+                if !is_bt_media_output_type(&kind) {
+                    continue;
+                }
+                connected = true;
+                if profile.is_empty() {
+                    profile = kind;
+                }
+                if let Some(name_pos) = trimmed.find("name:") {
+                    let after_name = &trimmed[name_pos + 5..];
+                    let candidate = match after_name.find(" addr:") {
+                        Some(addr_pos) => after_name[..addr_pos].trim(),
+                        None => after_name.trim_end_matches(']').trim(),
+                    };
+                    if !candidate.is_empty() && device_name.is_empty() {
+                        device_name = candidate.to_string();
+                    }
+                }
+            }
+            Section::ApmConnectedDevice => {
+                if trimmed.is_empty() {
+                    section = Section::None;
+                    continue;
+                }
+                for kind in [
+                    "bt_a2dp",
+                    "bt_a2dp_hp",
+                    "bt_a2dp_spk",
+                    "ble_headset",
+                    "ble_speaker",
+                    "ble_broadcast",
+                    "hearing_aid",
+                ] {
+                    let needle = format!("({kind})");
+                    if trimmed.to_ascii_lowercase().contains(&needle) {
+                        connected = true;
+                        if profile.is_empty() {
+                            profile = kind.to_string();
+                        }
+                        break;
+                    }
+                }
+            }
+            Section::StreamMusic => {
+                if trimmed.is_empty() || trimmed.starts_with("- STREAM_") {
+                    section = Section::None;
+                    continue;
+                }
+                if let Some(devs_str) = trimmed.strip_prefix("Devices:") {
+                    for raw_tok in devs_str.split([',', ' ', '\t']) {
+                        let tok = raw_tok.trim();
+                        if tok.is_empty() {
+                            continue;
+                        }
+                        let kind = tok.split('(').next().unwrap_or(tok).to_ascii_lowercase();
+                        if is_bt_stream_route_type(&kind) {
+                            connected = true;
+                            if profile.is_empty() {
+                                profile = kind;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            Section::None => {}
+        }
+    }
+
+    if connected && device_name.is_empty() && !active_comm_name.is_empty() {
+        device_name = active_comm_name;
+    }
+
+    BluetoothAudioState {
+        connected,
+        device_name,
+        profile,
+    }
+}
+
 /// Resolve the required SHA-256 checksum for a `scrcpy` download.
 ///
 /// Fails closed if no pinned checksum exists for the requested OS/architecture/version
@@ -585,6 +802,15 @@ impl AndroidManager {
     }
 
     fn run_adb(&self, args: &[&str], serial: Option<&str>) -> Result<CommandResult, AndroidError> {
+        self.run_adb_with_timeout(args, serial, Duration::from_secs(10))
+    }
+
+    fn run_adb_with_timeout(
+        &self,
+        args: &[&str],
+        serial: Option<&str>,
+        timeout: Duration,
+    ) -> Result<CommandResult, AndroidError> {
         let adb_bin = self.find_adb().ok_or_else(|| {
             AndroidError::Message(
                 "adb command not found. Please install adb or run 'soundhop android install'."
@@ -601,8 +827,23 @@ impl AndroidManager {
             full.push((*a).to_string());
         }
         self.runner
-            .run(&full, None, Duration::from_secs(10))
+            .run(&full, None, timeout)
             .map_err(|e| AndroidError::Message(e.to_string()))
+    }
+
+    pub fn get_bluetooth_audio_state(
+        &self,
+        serial: &str,
+    ) -> Result<BluetoothAudioState, AndroidError> {
+        let res = self.run_adb_with_timeout(
+            &["shell", "dumpsys", "audio"],
+            Some(serial),
+            Duration::from_secs(3),
+        )?;
+        if !res.ok() {
+            return Err(adb_command_error("adb shell dumpsys audio", &res));
+        }
+        Ok(parse_dumpsys_audio_bluetooth(&res.stdout))
     }
 
     pub fn list_devices(&self) -> Vec<AdbDevice> {
@@ -1303,6 +1544,10 @@ struct CaptureInner {
     codec: String,
     source: String,
     as_mic: bool,
+    paused_for_bluetooth: bool,
+    paused_reason: String,
+    bluetooth_device: String,
+    bluetooth_profile: String,
     virtual_sink_module: u32,
     virtual_source_module: u32,
     previous_default_source: String,
@@ -1336,6 +1581,10 @@ impl AndroidCaptureSession {
                 codec: String::new(),
                 source: String::new(),
                 as_mic: false,
+                paused_for_bluetooth: false,
+                paused_reason: String::new(),
+                bluetooth_device: String::new(),
+                bluetooth_profile: String::new(),
                 virtual_sink_module: 0,
                 virtual_source_module: 0,
                 previous_default_source: String::new(),
@@ -1388,6 +1637,63 @@ impl AndroidCaptureSession {
         false
     }
 
+    pub fn is_paused_for_bluetooth(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.paused_for_bluetooth
+    }
+
+    pub fn set_paused_for_bluetooth(
+        &self,
+        serial: &str,
+        device_name: &str,
+        codec: &str,
+        source: &str,
+        bt_device: &str,
+        bt_profile: &str,
+    ) -> serde_json::Value {
+        let _op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cleanup = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut child) = guard.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let cleanup = Self::take_exited_cleanup(&mut guard);
+            guard.serial = serial.to_string();
+            guard.device_name = if device_name.is_empty() {
+                serial.to_string()
+            } else {
+                device_name.to_string()
+            };
+            guard.codec = codec.to_string();
+            guard.source = source.to_string();
+            guard.paused_for_bluetooth = true;
+            guard.paused_reason = "bluetooth".to_string();
+            guard.bluetooth_device = bt_device.to_string();
+            guard.bluetooth_profile = bt_profile.to_string();
+            guard.started_at = 0.0;
+            cleanup
+        };
+        if let Some((src_mod, sink_mod, prev_src)) = cleanup {
+            self.cleanup_virtual_mic(src_mod, sink_mod, &prev_src);
+        }
+        self.status()
+    }
+
+    pub fn update_bluetooth_device(&self, bt_device: &str, bt_profile: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.bluetooth_device = bt_device.to_string();
+        guard.bluetooth_profile = bt_profile.to_string();
+    }
+
+    pub fn clear_bluetooth_pause(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.paused_for_bluetooth = false;
+        guard.paused_reason.clear();
+        guard.bluetooth_device.clear();
+        guard.bluetooth_profile.clear();
+    }
+
     pub fn status(&self) -> serde_json::Value {
         let (val, cleanup) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1399,6 +1705,7 @@ impl AndroidCaptureSession {
                     pid = child.id();
                 }
             }
+            let paused_bt = !active && guard.paused_for_bluetooth;
             let cleanup = if !active {
                 Self::take_exited_cleanup(&mut guard)
             } else {
@@ -1421,10 +1728,14 @@ impl AndroidCaptureSession {
                 .collect();
             let val = serde_json::json!({
                 "active": active,
-                "serial": if active { &guard.serial } else { "" },
-                "device_name": if active { &guard.device_name } else { "" },
-                "codec": if active { &guard.codec } else { "" },
-                "source": if active { &guard.source } else { "" },
+                "paused_for_bluetooth": paused_bt,
+                "paused_reason": if paused_bt { &guard.paused_reason } else { "" },
+                "bluetooth_device": if paused_bt || active { &guard.bluetooth_device } else { "" },
+                "bluetooth_profile": if paused_bt || active { &guard.bluetooth_profile } else { "" },
+                "serial": if active || paused_bt { &guard.serial } else { "" },
+                "device_name": if active || paused_bt { &guard.device_name } else { "" },
+                "codec": if active || paused_bt { &guard.codec } else { "" },
+                "source": if active || paused_bt { &guard.source } else { "" },
                 "as_mic": if active { guard.as_mic } else { false },
                 "virtual_source": if active && guard.as_mic { "soundhop_android_mic" } else { "" },
                 "pid": pid,
@@ -1553,6 +1864,10 @@ impl AndroidCaptureSession {
             g.codec = effective_codec.to_string();
             g.source = effective_source.to_string();
             g.as_mic = as_mic;
+            g.paused_for_bluetooth = false;
+            g.paused_reason.clear();
+            g.bluetooth_device.clear();
+            g.bluetooth_profile.clear();
             g.virtual_sink_module = virt_sink_mod;
             g.virtual_source_module = virt_src_mod;
             g.previous_default_source = prev_source;
@@ -1653,6 +1968,10 @@ impl AndroidCaptureSession {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            guard.paused_for_bluetooth = false;
+            guard.paused_reason.clear();
+            guard.bluetooth_device.clear();
+            guard.bluetooth_profile.clear();
             Self::take_exited_cleanup(&mut guard)
         };
         if let Some((src_mod, sink_mod, prev_src)) = cleanup {
@@ -2506,5 +2825,152 @@ mod tests {
             calls.lock().unwrap().is_empty(),
             "rejected URLs/serials must never invoke adb"
         );
+    }
+
+    #[test]
+    fn test_parse_dumpsys_audio_bluetooth_real_xiaomi_and_edge_cases() {
+        // Real Xiaomi 2211133G (Android 15) excerpt with Redmi Buds 6 Pro connected
+        // alongside always-present dummy 00:00 bt_sco and input 0x80000008 bt_sco_hs entries.
+        let xiaomi_connected = r#"
+- STREAM_MUSIC:
+   Muted: false
+   Muted Internally: false
+   Min: 0
+   Max: 150
+   streamVolume:50
+   Current: 1 (earpiece): 0, 2 (speaker): 0, 10 (bt_sco): 140, 80 (bt_a2dp): 50, 8000 (remote_submix): 150, 20000000 (ble_headset): 100, 40000000 (default): 100
+   Devices: bt_a2dp(80)
+   Volume Group: music
+
+AudioDeviceBroker:
+  Connected devices:
+    [DeviceInfo: type:0x10 (bt_sco) name: addr:XX:XX:XX:XX:00:00 identity addr:XX:XX:XX:XX:00:00 codec: 0 group:-1 peer addr: peer identity addr: disabled modes: {}]
+    [DeviceInfo: type:0x80000008 (bt_sco_hs) name: addr:XX:XX:XX:XX:00:00 identity addr:XX:XX:XX:XX:00:00 codec: 0 group:-1 peer addr: peer identity addr: disabled modes: {}]
+    [DeviceInfo: type:0x80 (bt_a2dp) name:Redmi Buds 6 Pro addr:XX:XX:XX:XX:E3:5F identity addr:XX:XX:XX:XX:E3:5F codec: 23000000 group:-1 peer addr: peer identity addr: disabled modes: {}]
+
+  APM Connected device (A2DP sink only):
+     type:0x80 (bt_a2dp) addr:0x80:00:BB:43:7A:E3:5F
+"#;
+        let st = parse_dumpsys_audio_bluetooth(xiaomi_connected);
+        assert!(st.connected);
+        assert_eq!(st.device_name, "Redmi Buds 6 Pro");
+        assert_eq!(st.profile, "bt_a2dp");
+        assert_eq!(st.display_label(), "Redmi Buds 6 Pro");
+
+        // Disconnected state with ONLY dummy 00:00 bt_sco and input bt_sco_hs entries.
+        let disconnected_with_placeholders = r#"
+- STREAM_TTS (aliased to: STREAM_MUSIC):
+   Devices: bt_a2dp(80)
+
+- STREAM_MUSIC:
+   Muted: false
+   streamVolume:50
+   Current: 2 (speaker): 50, 80 (bt_a2dp): 50, 8000 (remote_submix): 150
+   Devices: speaker(2), remote_submix(8000)
+
+AudioDeviceBroker:
+  Connected devices:
+    [DeviceInfo: type:0x10 (bt_sco) name: addr:XX:XX:XX:XX:00:00 identity addr:XX:XX:XX:XX:00:00 codec: 0 group:-1 peer addr: peer identity addr: disabled modes: {}]
+    [DeviceInfo: type:0x80000008 (bt_sco_hs) name: addr:XX:XX:XX:XX:00:00 identity addr:XX:XX:XX:XX:00:00 codec: 0 group:-1 peer addr: peer identity addr: disabled modes: {}]
+
+  APM Connected device (A2DP sink only):
+"#;
+        let dis = parse_dumpsys_audio_bluetooth(disconnected_with_placeholders);
+        assert!(!dis.connected, "dummy SCO entries and STREAM_TTS must not report BT connected");
+        assert_eq!(dis.display_label(), "Bluetooth headphones");
+
+        // LE Audio (ble_headset) headset connected.
+        let le_audio = r#"
+- STREAM_MUSIC:
+   Devices: ble_headset(20000000)
+
+AudioDeviceBroker:
+  Connected devices:
+    [DeviceInfo: type:0x20000000 (ble_headset) name:Pixel Buds Pro 2 addr:XX:XX:XX:XX:AA:BB codec: 0 group:1]
+"#;
+        let le = parse_dumpsys_audio_bluetooth(le_audio);
+        assert!(le.connected);
+        assert_eq!(le.device_name, "Pixel Buds Pro 2");
+        assert_eq!(le.profile, "ble_headset");
+
+        // Fallback name from Active communication device when Connected devices lacks name.
+        let comm_fallback = r#"
+- STREAM_MUSIC:
+   Devices: bt_a2dp(80)
+
+  Active communication device: AudioDeviceAttributes: role:output type:bt_a2dp addr:XX:XX:XX:XX:E3:5F name:Redmi Buds 6 Pro profiles:[{ENCODING_PCM_16BIT}]
+"#;
+        let fb = parse_dumpsys_audio_bluetooth(comm_fallback);
+        assert!(fb.connected);
+        assert_eq!(fb.device_name, "Redmi Buds 6 Pro");
+        assert_eq!(fb.profile, "bt_a2dp");
+
+        // Empty output reports disconnected.
+        assert!(!parse_dumpsys_audio_bluetooth("").connected);
+    }
+
+    #[test]
+    fn test_is_bluetooth_affected_source() {
+        assert!(is_bluetooth_affected_source("", false));
+        assert!(is_bluetooth_affected_source("output", false));
+        assert!(is_bluetooth_affected_source(" OUTPUT ", false));
+        assert!(!is_bluetooth_affected_source("playback", false));
+        assert!(!is_bluetooth_affected_source("mic", false));
+        assert!(!is_bluetooth_affected_source("mic-unprocessed", false));
+        assert!(!is_bluetooth_affected_source("output", true));
+        assert!(!is_bluetooth_affected_source("", true));
+    }
+
+    #[test]
+    fn test_capture_session_bluetooth_pause_lifecycle() {
+        use crate::backend::linux::LinuxAudioBackend;
+        use crate::util::MockRunner;
+
+        let runner = Arc::new(MockRunner::new(|args, _| {
+            Ok(CommandResult {
+                args: args.to_vec(),
+                returncode: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }));
+        let backend: Arc<dyn AudioBackend> = Arc::new(LinuxAudioBackend::with_runner(runner));
+        let mgr = Arc::new(AndroidManager::new("", ""));
+        let session = AndroidCaptureSession::new(mgr, backend);
+
+        assert!(!session.is_active());
+        assert!(!session.is_paused_for_bluetooth());
+
+        let paused = session.set_paused_for_bluetooth(
+            "192.168.1.99:5555",
+            "Xiaomi 2211133G",
+            "aac",
+            "output",
+            "Redmi Buds 6 Pro",
+            "bt_a2dp",
+        );
+        assert!(!session.is_active());
+        assert!(session.is_paused_for_bluetooth());
+        assert_eq!(paused["active"], false);
+        assert_eq!(paused["paused_for_bluetooth"], true);
+        assert_eq!(paused["paused_reason"], "bluetooth");
+        assert_eq!(paused["bluetooth_device"], "Redmi Buds 6 Pro");
+        assert_eq!(paused["bluetooth_profile"], "bt_a2dp");
+        assert_eq!(paused["serial"], "192.168.1.99:5555");
+        assert_eq!(paused["device_name"], "Xiaomi 2211133G");
+        assert_eq!(paused["codec"], "aac");
+        assert_eq!(paused["source"], "output");
+
+        session.update_bluetooth_device("Sony WH-1000XM5", "ble_headset");
+        let updated = session.status();
+        assert_eq!(updated["bluetooth_device"], "Sony WH-1000XM5");
+        assert_eq!(updated["bluetooth_profile"], "ble_headset");
+
+        let stopped = session.stop();
+        assert!(!session.is_paused_for_bluetooth());
+        assert_eq!(stopped["paused_for_bluetooth"], false);
+        assert_eq!(stopped["paused_reason"], "");
+        assert_eq!(stopped["bluetooth_device"], "");
+        assert_eq!(stopped["serial"], "");
     }
 }

@@ -844,7 +844,7 @@ impl Controller {
         Ok(())
     }
 
-    pub(super) fn should_notify(&self, explicit: Option<bool>) -> bool {
+    pub fn should_notify(&self, explicit: Option<bool>) -> bool {
         if let Some(exp) = explicit {
             return exp;
         }

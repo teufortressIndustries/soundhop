@@ -15,7 +15,7 @@ use soundhop_core::service::{
 };
 use soundhop_core::util::{atomic_write, config_path, local_addresses, log_path, state_path};
 
-use crate::{lock_or_recover, write_or_recover};
+use crate::{lock_or_recover, read_or_recover, write_or_recover};
 
 use super::commands::ipc_checked;
 use super::snapshot::{
@@ -335,8 +335,43 @@ impl WorkerState {
             return false;
         }
 
-        let mut guard = write_or_recover(&self.snapshot);
-        update.apply_to(&mut guard, self.onboarding_reopened.load(Ordering::Relaxed))
+        let (prev_hydrated, prev_and_active, prev_and_paused) = {
+            let g = read_or_recover(&self.snapshot);
+            (
+                g.hydrated,
+                g.android_session_active,
+                g.android_paused_for_bluetooth,
+            )
+        };
+        let (changed, next_and_active, next_and_paused, next_bt_device) = {
+            let mut guard = write_or_recover(&self.snapshot);
+            let changed =
+                update.apply_to(&mut guard, self.onboarding_reopened.load(Ordering::Relaxed));
+            (
+                changed,
+                guard.android_session_active,
+                guard.android_paused_for_bluetooth,
+                guard.android_bluetooth_device.clone(),
+            )
+        };
+        if prev_hydrated {
+            if !prev_and_paused && next_and_paused {
+                let bt_label = if next_bt_device.is_empty() {
+                    "Bluetooth headphones"
+                } else {
+                    next_bt_device.as_str()
+                };
+                self.push_toast(
+                    format!(
+                        "Phone audio paused — {bt_label} connected. Will resume when Bluetooth disconnects."
+                    ),
+                    false,
+                );
+            } else if prev_and_paused && !prev_and_active && next_and_active {
+                self.push_toast("Phone audio resumed on PC.", false);
+            }
+        }
+        changed
     }
 
     pub(super) fn handle_android_install_tools(&mut self) {
@@ -431,25 +466,174 @@ impl WorkerState {
                 "Failed to start phone audio",
             )
         } else {
-            self.controller
-                .android_session
-                .start(
-                    &serial,
-                    &device_name,
-                    Some(&codec),
-                    Some(&source),
-                    as_mic,
-                    Some(buffer_ms),
-                    Some(128_000),
-                    duplicate,
-                )
-                .map_err(|e| e.to_string())
+            let policy = lock_or_recover(&self.controller.config)
+                .android
+                .bluetooth_policy
+                .clone();
+            let mut local_paused_bt: Option<String> = None;
+            let mut local_bt_err: Option<String> = None;
+            if soundhop_core::android::is_bluetooth_affected_source(&source, as_mic)
+                && policy != "ignore"
+            {
+                if let Ok(bt) = self
+                    .controller
+                    .android_manager
+                    .get_bluetooth_audio_state(&serial)
+                {
+                    if bt.connected {
+                        let bt_label = bt.display_label();
+                        match policy.as_str() {
+                            "pause_and_resume" => {
+                                let st = self.controller.android_session.set_paused_for_bluetooth(
+                                    &serial,
+                                    &device_name,
+                                    &codec,
+                                    &source,
+                                    &bt_label,
+                                    &bt.profile,
+                                );
+                                local_paused_bt = Some(bt_label);
+                                let _ = st;
+                            }
+                            "stop" => {
+                                local_bt_err = Some(format!(
+                                    "Bluetooth audio ({bt_label}) is connected to {device_name}. Disconnect Bluetooth or switch Capture From to App Playback."
+                                ));
+                            }
+                            "notify_only" => {
+                                self.push_toast(
+                                    format!(
+                                        "{bt_label} connected to {device_name} — PC audio will stop while Bluetooth is active."
+                                    ),
+                                    false,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let Some(err) = local_bt_err {
+                Err(err)
+            } else if let Some(bt_label) = local_paused_bt {
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "paused_for_bluetooth": true,
+                    "bluetooth_device": bt_label,
+                }))
+            } else {
+                self.controller
+                    .android_session
+                    .start(
+                        &serial,
+                        &device_name,
+                        Some(&codec),
+                        Some(&source),
+                        as_mic,
+                        Some(buffer_ms),
+                        Some(128_000),
+                        duplicate,
+                    )
+                    .map_err(|e| e.to_string())
+            }
         };
         write_or_recover(&self.snapshot).android_starting = false;
         self.set_busy(None);
         match res {
-            Ok(_) => {
-                self.push_toast(format!("Listening to {device_name}."), false);
+            Ok(resp) => {
+                if resp
+                    .get("paused_for_bluetooth")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    let bt_label = resp
+                        .get("bluetooth_device")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Bluetooth headphones");
+                    self.push_toast(
+                        format!(
+                            "Phone audio paused — {bt_label} is connected. Will resume when Bluetooth disconnects."
+                        ),
+                        false,
+                    );
+                } else {
+                    self.push_toast(format!("Listening to {device_name}."), false);
+                }
+                self.refresh_fast(true);
+            }
+            Err(e) => {
+                self.push_toast(e, true);
+                self.refresh_fast(true);
+            }
+        }
+    }
+
+    pub(super) fn handle_android_resume(&mut self) {
+        self.set_busy(Some("Checking phone Bluetooth status...".to_string()));
+        let res = if ipc_is_running(None) {
+            ipc_checked(
+                "android_resume",
+                serde_json::json!({}),
+                Duration::from_secs(10),
+                "Could not resume phone audio",
+            )
+            .map(|_| ())
+        } else {
+            let sess = self.controller.android_session.status();
+            if !sess
+                .get("paused_for_bluetooth")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                Err("No paused Android audio session to resume.".to_string())
+            } else {
+                let serial = sess["serial"].as_str().unwrap_or("").to_string();
+                let device_name = sess["device_name"].as_str().unwrap_or("").to_string();
+                let codec = sess["codec"].as_str().unwrap_or("aac").to_string();
+                let source = sess["source"].as_str().unwrap_or("output").to_string();
+                let cfg_and = lock_or_recover(&self.controller.config).android.clone();
+                if let Ok(bt) = self
+                    .controller
+                    .android_manager
+                    .get_bluetooth_audio_state(&serial)
+                {
+                    if bt.connected {
+                        let bt_label = bt.display_label();
+                        self.controller
+                            .android_session
+                            .update_bluetooth_device(&bt_label, &bt.profile);
+                        self.set_busy(None);
+                        self.push_toast(
+                            format!(
+                                "{bt_label} is still connected to {device_name}. Disconnect Bluetooth or switch Capture From to App Playback."
+                            ),
+                            true,
+                        );
+                        self.refresh_fast(true);
+                        return;
+                    }
+                }
+                self.controller
+                    .android_session
+                    .start(
+                        &serial,
+                        &device_name,
+                        Some(&codec),
+                        Some(&source),
+                        false,
+                        Some(cfg_and.buffer_ms),
+                        Some(cfg_and.bit_rate),
+                        cfg_and.duplicate_audio,
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+        };
+        self.set_busy(None);
+        match res {
+            Ok(()) => {
+                self.push_toast("Phone audio resumed.", false);
                 self.refresh_fast(true);
             }
             Err(e) => {
