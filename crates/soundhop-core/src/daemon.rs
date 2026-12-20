@@ -822,7 +822,9 @@ impl Daemon {
                         .update_bluetooth_device(&bt.display_label(), &bt.profile);
                 }
                 Ok(_) => {
-                    let since = *tracker.bt_disconnected_since.get_or_insert_with(Instant::now);
+                    let since = *tracker
+                        .bt_disconnected_since
+                        .get_or_insert_with(Instant::now);
                     if since.elapsed() < tracker.bt_resume_debounce {
                         return;
                     }

@@ -2876,7 +2876,10 @@ AudioDeviceBroker:
   APM Connected device (A2DP sink only):
 "#;
         let dis = parse_dumpsys_audio_bluetooth(disconnected_with_placeholders);
-        assert!(!dis.connected, "dummy SCO entries and STREAM_TTS must not report BT connected");
+        assert!(
+            !dis.connected,
+            "dummy SCO entries and STREAM_TTS must not report BT connected"
+        );
         assert_eq!(dis.display_label(), "Bluetooth headphones");
 
         // LE Audio (ble_headset) headset connected.

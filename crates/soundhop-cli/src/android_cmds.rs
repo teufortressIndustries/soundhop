@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use soundhop_core::android::is_bluetooth_affected_source;
 use soundhop_core::controller::Controller;
-use soundhop_core::util::{install_signal_handlers, lock_or_recover, notify, signal_stop_requested};
+use soundhop_core::util::{
+    install_signal_handlers, lock_or_recover, notify, signal_stop_requested,
+};
 #[cfg(feature = "gui")]
 use soundhop_gui::open_android_wizard;
 
@@ -308,14 +310,17 @@ pub fn handle_android(controller: &Arc<Controller>, args: &AndroidArgs, json_out
                 .android
                 .bluetooth_policy
                 .clone();
-            let bt_affected = is_bluetooth_affected_source(&source, args.as_mic)
-                && bt_policy != "ignore";
+            let bt_affected =
+                is_bluetooth_affected_source(&source, args.as_mic) && bt_policy != "ignore";
             let notify_allowed = !json_out && controller.should_notify(None);
             let mut paused_for_bt = false;
             let mut bt_notify_only_warned = false;
 
             if bt_affected {
-                if let Ok(bt) = controller.android_manager.get_bluetooth_audio_state(&serial) {
+                if let Ok(bt) = controller
+                    .android_manager
+                    .get_bluetooth_audio_state(&serial)
+                {
                     if bt.connected {
                         let bt_label = bt.display_label();
                         match bt_policy.as_str() {
@@ -422,7 +427,10 @@ pub fn handle_android(controller: &Arc<Controller>, args: &AndroidArgs, json_out
                             .is_some_and(|since| since.elapsed() >= BT_RESUME_DEBOUNCE);
                     if poll_due {
                         last_bt_check = Instant::now();
-                        match controller.android_manager.get_bluetooth_audio_state(&serial) {
+                        match controller
+                            .android_manager
+                            .get_bluetooth_audio_state(&serial)
+                        {
                             Ok(bt) if bt.connected => {
                                 bt_disconnected_since = None;
                                 let bt_label = bt.display_label();
@@ -526,9 +534,7 @@ pub fn handle_android(controller: &Arc<Controller>, args: &AndroidArgs, json_out
                                         }
                                     }
                                 } else {
-                                    controller
-                                        .android_session
-                                        .update_bluetooth_device("", "");
+                                    controller.android_session.update_bluetooth_device("", "");
                                 }
                             }
                             Err(_) => {
