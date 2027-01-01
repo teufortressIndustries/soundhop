@@ -1,21 +1,17 @@
 //! `soundhop-gui` — Native OS system tray (`tray-icon` + `muda`) and unified NUI Control Center (`eframe`/`egui`).
 
-pub mod android_wizard;
 pub mod app;
 pub mod backend;
-pub mod settings;
 pub mod theme;
 pub mod tray;
 pub mod views;
 pub mod widgets;
 
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use soundhop_core::controller::Controller;
 
-pub(crate) fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
+pub(crate) use soundhop_core::util::lock_or_recover;
 
 pub(crate) fn read_or_recover<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|e| e.into_inner())
@@ -25,9 +21,7 @@ pub(crate) fn write_or_recover<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(|e| e.into_inner())
 }
 
-pub use android_wizard::open_android_wizard;
 pub use app::{open_control_center, open_control_center_with_toast, GuiTab};
-pub use settings::open_settings_dialog;
 pub use tray::run_tray;
 
 /// Launch the unified SoundHop Control Center window on the given tab.

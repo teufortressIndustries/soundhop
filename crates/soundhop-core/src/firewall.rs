@@ -155,6 +155,29 @@ impl FirewallPorts {
         }
     }
 
+    /// Build the required firewall port set from a SoundHop [`Config`] and an optional
+    /// live daemon/controller status JSON payload so ad-hoc Web Broadcast ports are included.
+    pub fn from_config_and_status(cfg: &Config, status_json: Option<&serde_json::Value>) -> Self {
+        if let Some(wb) = status_json.and_then(|v| v.get("web_broadcast")) {
+            if wb.get("active").and_then(|v| v.as_bool()) == Some(true) {
+                let web_port = wb
+                    .get("http_port")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0)
+                    .unwrap_or(cfg.sharing.web_port);
+                let webrtc_port = wb
+                    .get("webrtc_udp_port")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0)
+                    .unwrap_or(cfg.sharing.webrtc_port);
+                return Self::from_config_with_web(cfg, true, web_port, webrtc_port);
+            }
+        }
+        Self::from_config(cfg)
+    }
+
     /// Ordered, deduplicated list of firewall port specifications to inspect or open.
     pub fn specs(&self) -> Vec<FirewallPortSpec> {
         let mut out = Vec::new();
@@ -2249,5 +2272,32 @@ Action:                               Block
             .collect();
         assert!(default_close_rules.contains(&"SoundHop Web (4717/tcp)".to_string()));
         assert!(default_close_rules.contains(&"SoundHop WebRTC (4718/udp)".to_string()));
+    }
+
+    #[test]
+    fn test_from_config_and_status_includes_adhoc_web_ports() {
+        let mut cfg = Config::default();
+        cfg.sharing.web_enabled = false;
+        let status = serde_json::json!({
+            "web_broadcast": {
+                "active": true,
+                "http_port": 5717,
+                "webrtc_udp_port": 5718
+            }
+        });
+        let ports = FirewallPorts::from_config_and_status(&cfg, Some(&status));
+        assert_eq!(ports.web_tcp, Some(5717));
+        assert_eq!(ports.webrtc_udp, Some(5718));
+
+        let inactive = serde_json::json!({
+            "web_broadcast": {
+                "active": false,
+                "http_port": 5717,
+                "webrtc_udp_port": 5718
+            }
+        });
+        let ports_off = FirewallPorts::from_config_and_status(&cfg, Some(&inactive));
+        assert_eq!(ports_off.web_tcp, None);
+        assert_eq!(ports_off.webrtc_udp, None);
     }
 }

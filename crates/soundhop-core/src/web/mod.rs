@@ -16,7 +16,6 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use ipnet::IpNet;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -162,14 +161,8 @@ impl WebBroadcastConfig {
         audio_params: AudioParams,
         capture_source_label: impl Into<String>,
     ) -> Self {
-        let allowed_networks = if cfg.sharing.allowed_networks.is_empty() {
-            DEFAULT_LAN_NETWORKS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect()
-        } else {
-            cfg.sharing.allowed_networks.clone()
-        };
+        let allowed_networks =
+            crate::util::effective_allowed_networks(&cfg.sharing.allowed_networks);
         let tls_cert_path = Some(cfg.sharing.web_tls_cert_path.trim())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
@@ -198,10 +191,7 @@ impl WebBroadcastConfig {
     fn normalized(mut self) -> Self {
         self.max_clients = self.max_clients.clamp(1, MAX_WEB_CLIENTS_LIMIT);
         if self.allowed_networks.is_empty() {
-            self.allowed_networks = DEFAULT_LAN_NETWORKS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect();
+            self.allowed_networks = crate::util::effective_allowed_networks(&[]);
         }
         if self.device_name.trim().is_empty() {
             self.device_name = hostname_name();
@@ -336,29 +326,7 @@ pub fn build_listen_urls(http_port: u16, token: Option<&str>) -> (Vec<String>, S
 
 /// Return `true` when `ip` is loopback or belongs to `allowed_networks`.
 pub(crate) fn is_ip_allowed(ip: &IpAddr, allowed_networks: &[String]) -> bool {
-    let normalized = match ip {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(*v6)),
-        IpAddr::V4(_) => *ip,
-    };
-    if normalized.is_loopback() {
-        return true;
-    }
-    let nets: &[String] = allowed_networks;
-    for net_str in nets {
-        if let Ok(net) = net_str.parse::<IpNet>() {
-            if net.contains(&normalized) {
-                return true;
-            }
-        } else if let Ok(single) = net_str.parse::<IpAddr>() {
-            if single == normalized {
-                return true;
-            }
-        }
-    }
-    false
+    crate::util::is_ip_allowed(ip, allowed_networks)
 }
 
 /// Returns `true` when this binary was compiled with GStreamer Opus/audio capture support.

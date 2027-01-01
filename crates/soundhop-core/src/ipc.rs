@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -48,6 +48,13 @@ impl IpcServer {
             ensure_dir(parent)
                 .map_err(|e| IpcError::Error(format!("Unsafe IPC directory: {e}")))?;
         }
+        #[cfg(unix)]
+        if self.path.exists() && std::os::unix::net::UnixStream::connect(&self.path).is_ok() {
+            return Err(IpcError::Error(format!(
+                "IPC socket {} is already active",
+                self.path.display()
+            )));
+        }
         let _ = fs::remove_file(&self.path);
         let port_file = self.path.with_extension("port");
         let auth_file = self.path.with_extension("auth");
@@ -66,15 +73,36 @@ impl IpcServer {
                 let _ = listener.set_nonblocking(true);
                 let stop = Arc::clone(&self.stop_flag);
                 let handler = Arc::clone(&self.handler);
+                let in_flight = Arc::new(AtomicUsize::new(0));
+                const MAX_INFLIGHT_IPC_CONNECTIONS: usize = 32;
+                struct IpcConnGuard(Arc<AtomicUsize>);
+                impl Drop for IpcConnGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
                 let handle = thread::spawn(move || {
                     while !stop.load(Ordering::SeqCst) {
                         match listener.accept() {
                             Ok((stream, _)) => {
+                                if in_flight
+                                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                                        (cur < MAX_INFLIGHT_IPC_CONNECTIONS).then_some(cur + 1)
+                                    })
+                                    .is_err()
+                                {
+                                    drop(stream);
+                                    continue;
+                                }
                                 let _ = stream.set_nonblocking(false);
                                 let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                                 let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                                 let h = Arc::clone(&handler);
-                                thread::spawn(move || serve_stream(stream, None, h));
+                                let guard = IpcConnGuard(Arc::clone(&in_flight));
+                                thread::spawn(move || {
+                                    let _guard = guard;
+                                    serve_stream(stream, None, h);
+                                });
                             }
                             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                 thread::sleep(Duration::from_millis(30));
@@ -104,16 +132,37 @@ impl IpcServer {
         let _ = tcp.set_nonblocking(true);
         let stop = Arc::clone(&self.stop_flag);
         let handler = Arc::clone(&self.handler);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        const MAX_INFLIGHT_IPC_CONNECTIONS: usize = 32;
+        struct IpcConnGuard(Arc<AtomicUsize>);
+        impl Drop for IpcConnGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         let handle = thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
                 match tcp.accept() {
                     Ok((stream, _)) => {
+                        if in_flight
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                                (cur < MAX_INFLIGHT_IPC_CONNECTIONS).then_some(cur + 1)
+                            })
+                            .is_err()
+                        {
+                            drop(stream);
+                            continue;
+                        }
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                         let h = Arc::clone(&handler);
                         let tok = Some(token.clone());
-                        thread::spawn(move || serve_stream(stream, tok, h));
+                        let guard = IpcConnGuard(Arc::clone(&in_flight));
+                        thread::spawn(move || {
+                            let _guard = guard;
+                            serve_stream(stream, tok, h);
+                        });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(30));
@@ -270,6 +319,34 @@ fn exchange_json<S: std::io::Read + Write>(mut stream: S, req: Value) -> Result<
     Ok(resp)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_cmdline_is_soundhop(cmdline: &[u8]) -> bool {
+    let argv0_bytes = cmdline.split(|&b| b == 0).next().unwrap_or(&[]);
+    if argv0_bytes.is_empty() {
+        return false;
+    }
+    let argv0 = String::from_utf8_lossy(argv0_bytes);
+    let file_name = Path::new(argv0.as_ref())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(argv0.as_ref());
+    file_name.to_ascii_lowercase().contains("soundhop")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_proc_zombie(stat: &str) -> bool {
+    let Some(idx) = stat.rfind(')') else {
+        return false;
+    };
+    let Some(&state) = stat.as_bytes()[idx + 1..]
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+    else {
+        return false;
+    };
+    matches!(state, b'Z' | b'X')
+}
+
 pub fn is_soundhop_process(pid: u64) -> bool {
     if pid <= 1 || pid == u64::from(std::process::id()) {
         return false;
@@ -277,13 +354,12 @@ pub fn is_soundhop_process(pid: u64) -> bool {
     #[cfg(target_os = "linux")]
     {
         if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) {
-            if comm.to_lowercase().contains("soundhop") {
+            if comm.trim().to_ascii_lowercase().contains("soundhop") {
                 return true;
             }
         }
         if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
-            let s = String::from_utf8_lossy(&cmdline).to_lowercase();
-            return s.contains("soundhop");
+            return linux_cmdline_is_soundhop(&cmdline);
         }
         false
     }
@@ -348,7 +424,16 @@ pub fn is_process_alive(pid: u64) -> bool {
         let Ok(pid_t) = libc::pid_t::try_from(pid) else {
             return false;
         };
-        unsafe { libc::kill(pid_t, 0) == 0 }
+        if unsafe { libc::kill(pid_t, 0) != 0 } {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => return !is_linux_proc_zombie(&stat),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => {}
+        }
+        true
     }
     #[cfg(windows)]
     {
@@ -466,11 +551,9 @@ pub fn find_soundhop_process_with_arg(arg: &str) -> Option<u64> {
                 .filter(|s| !s.is_empty())
                 .map(|s| String::from_utf8_lossy(s).into_owned())
                 .collect();
-            let is_soundhop = args
-                .first()
-                .is_some_and(|exe| exe.to_lowercase().contains("soundhop"))
+            let is_soundhop = linux_cmdline_is_soundhop(&cmdline)
                 || fs::read_to_string(entry.path().join("comm"))
-                    .is_ok_and(|c| c.to_lowercase().contains("soundhop"));
+                    .is_ok_and(|c| c.trim().to_ascii_lowercase().contains("soundhop"));
             if is_soundhop && args.iter().skip(1).any(|a| a == arg) {
                 return Some(pid);
             }
@@ -608,5 +691,43 @@ mod tests {
         assert!(!force_terminate_process(self_pid));
         assert!(!force_terminate_process(0));
         assert!(!force_terminate_process(1));
+    }
+
+    #[test]
+    fn test_linux_cmdline_is_soundhop() {
+        assert!(linux_cmdline_is_soundhop(b"/usr/bin/soundhop\0daemon\0"));
+        assert!(linux_cmdline_is_soundhop(
+            b"/home/pea/Applications/SoundHop\0tray\0"
+        ));
+        assert!(linux_cmdline_is_soundhop(b"soundhop-gui\0"));
+        assert!(!linux_cmdline_is_soundhop(
+            b"/usr/bin/vim\0/home/pea/soundhop/README.md\0"
+        ));
+        assert!(!linux_cmdline_is_soundhop(b"/home/pea/soundhop/helper\0"));
+        assert!(!linux_cmdline_is_soundhop(b""));
+    }
+
+    #[test]
+    fn test_is_linux_proc_zombie() {
+        assert!(is_linux_proc_zombie("123 (soundhop) Z 1 1 1 0 -1"));
+        assert!(is_linux_proc_zombie("123 (my (proc)) X 1 1 1 0 -1"));
+        assert!(!is_linux_proc_zombie("123 (soundhop) S 1 1 1 0 -1"));
+        assert!(!is_linux_proc_zombie("123 (soundhop) R 1 1 1 0 -1"));
+    }
+
+    #[test]
+    fn test_ipc_server_refuses_to_unlink_active_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("active.sock");
+        let handler: IpcHandler = Arc::new(|_| serde_json::json!({ "ok": true, "pong": true }));
+        let server1 = IpcServer::new(Arc::clone(&handler), Some(sock.clone()));
+        server1.start().unwrap();
+
+        let server2 = IpcServer::new(handler, Some(sock.clone()));
+        let err = server2.start();
+        assert!(err.is_err());
+        assert!(is_running(Some(&sock)));
+
+        server1.stop();
     }
 }

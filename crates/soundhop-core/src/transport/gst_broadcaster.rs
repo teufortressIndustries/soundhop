@@ -738,13 +738,32 @@ fn start_broadcaster_pipeline(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
                     let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    let frame_samples = frame_samples_atomic.load(Ordering::Acquire);
+                    let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
+                    let frame_samples = buffer
+                        .duration()
+                        .map(|dur| {
+                            ((dur
+                                .nseconds()
+                                .saturating_mul(u64::from(BROADCAST_SAMPLE_RATE))
+                                + 500_000_000)
+                                / 1_000_000_000) as u32
+                        })
+                        .filter(|&s| s > 0)
+                        // Snap past opusenc's 312-sample pre-skip trim on packet 0 while
+                        // preserving real 20ms vs 40ms frame boundaries across queued buffers.
+                        .map(|s| {
+                            if s >= 1440 {
+                                POTATO_OPUS_FRAME_SAMPLES
+                            } else {
+                                BROADCAST_FRAME_SAMPLES
+                            }
+                        })
+                        .unwrap_or_else(|| frame_samples_atomic.load(Ordering::Acquire));
                     if reg.opus_count() == 0 {
                         skipped_counter.fetch_add(1, Ordering::Relaxed);
                         pts_samples = pts_samples.saturating_add(u64::from(frame_samples));
                         return Ok(gst::FlowSuccess::Ok);
                     }
-                    let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                     let bytes = map.as_slice();
                     if bytes.is_empty() {

@@ -184,63 +184,8 @@ pub fn init_bundled_gst_env() {
 }
 
 // ---------------------------------------------------------------------------
-// Transport Engine Traits & Telemetry
+// Stream Telemetry
 // ---------------------------------------------------------------------------
-
-/// Narrow abstraction over a running outbound audio stream handle.
-pub trait TransportOutbound: Send + Sync {
-    /// Returns `true` while the outbound streaming worker is still running.
-    fn is_running(&self) -> bool;
-
-    /// Authenticated remote server `device_id`.
-    fn server_device_id(&self) -> &str;
-
-    /// Snapshot live RTT, jitter buffer, drop, and volume telemetry.
-    fn telemetry(&self) -> StreamTelemetry;
-
-    /// Canonical profile name for the negotiated audio stream.
-    fn profile_name(&self) -> &'static str;
-
-    /// Forward a volume change (`0..=150`) to the remote receiver; returns `true` if queued.
-    fn set_volume(&self, pct: u8) -> bool;
-
-    /// Forward a mute state change to the remote receiver; returns `true` if queued.
-    fn set_mute(&self, muted: bool) -> bool;
-
-    /// Trigger an immediate `Ping`/`Pong` telemetry probe; returns `true` if queued.
-    fn request_ping(&self) -> bool;
-
-    /// Request graceful shutdown and join the worker thread.
-    fn stop(&self);
-}
-
-/// Narrow abstraction over an inbound audio transport listener/session engine.
-pub trait AudioTransportEngine: Send + Sync {
-    /// Stable identifier for this transport engine (`"gst-srtp"`).
-    fn engine_id(&self) -> &'static str;
-
-    /// Bind and start the inbound transport listener on `bind_addr`.
-    fn start_listener(
-        &self,
-        bind_addr: SocketAddr,
-        server_device_id: String,
-        rtp_port: u16,
-        trust: Arc<dyn TrustLookup>,
-        playback_factory: PlaybackEndpointFactory,
-    ) -> TransportResult<SocketAddr>;
-
-    /// Stop the inbound listener and disconnect all active inbound peer sessions.
-    fn stop_listener(&self);
-
-    /// Address the inbound listener is currently bound to, if running.
-    fn listener_addr(&self) -> Option<SocketAddr>;
-
-    /// List `device_id`s of all currently connected inbound peers.
-    fn active_inbound_peers(&self) -> Vec<String>;
-
-    /// Immediately terminate the active inbound stream for `device_id`.
-    fn disconnect_peer(&self, device_id: &str) -> bool;
-}
 
 /// Live telemetry snapshot reported by an outbound SRTP/Opus audio stream.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1027,42 +972,6 @@ impl OutboundSessionHandle {
     }
 }
 
-impl TransportOutbound for OutboundSessionHandle {
-    fn is_running(&self) -> bool {
-        OutboundSessionHandle::is_running(self)
-    }
-
-    fn server_device_id(&self) -> &str {
-        OutboundSessionHandle::server_device_id(self)
-    }
-
-    fn telemetry(&self) -> StreamTelemetry {
-        OutboundSessionHandle::telemetry(self)
-    }
-
-    fn profile_name(&self) -> &'static str {
-        AudioProfile::from_audio_params(&self.audio_params)
-            .map(AudioProfile::as_str)
-            .unwrap_or("opus-balanced")
-    }
-
-    fn set_volume(&self, pct: u8) -> bool {
-        OutboundSessionHandle::set_volume(self, pct).is_ok()
-    }
-
-    fn set_mute(&self, muted: bool) -> bool {
-        OutboundSessionHandle::set_mute(self, muted).is_ok()
-    }
-
-    fn request_ping(&self) -> bool {
-        OutboundSessionHandle::request_ping(self).is_ok()
-    }
-
-    fn stop(&self) {
-        OutboundSessionHandle::stop(self);
-    }
-}
-
 impl Drop for OutboundSessionHandle {
     fn drop(&mut self) {
         self.stop();
@@ -1390,45 +1299,6 @@ impl Sht3SessionManager {
 impl Drop for Sht3SessionManager {
     fn drop(&mut self) {
         self.stop_listener();
-    }
-}
-
-impl AudioTransportEngine for Sht3SessionManager {
-    fn engine_id(&self) -> &'static str {
-        "gst-srtp"
-    }
-
-    fn start_listener(
-        &self,
-        bind_addr: SocketAddr,
-        server_device_id: String,
-        rtp_port: u16,
-        trust: Arc<dyn TrustLookup>,
-        playback_factory: PlaybackEndpointFactory,
-    ) -> TransportResult<SocketAddr> {
-        Sht3SessionManager::start_listener(
-            self,
-            bind_addr,
-            Sht3ServerConfig::new(server_device_id).with_rtp_port(rtp_port),
-            trust,
-            playback_factory,
-        )
-    }
-
-    fn stop_listener(&self) {
-        Sht3SessionManager::stop_listener(self);
-    }
-
-    fn listener_addr(&self) -> Option<SocketAddr> {
-        Sht3SessionManager::listener_addr(self)
-    }
-
-    fn active_inbound_peers(&self) -> Vec<String> {
-        Sht3SessionManager::active_inbound_peers(self)
-    }
-
-    fn disconnect_peer(&self, device_id: &str) -> bool {
-        Sht3SessionManager::disconnect_peer(self, device_id)
     }
 }
 

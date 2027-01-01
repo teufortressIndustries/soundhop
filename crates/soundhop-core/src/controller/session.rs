@@ -126,7 +126,7 @@ impl Controller {
         peer: &Peer,
         opts: ConnectOptions,
     ) -> Result<serde_json::Value, ControllerError> {
-        self.reload_state_for_op();
+        self.reload_from_disk_locked();
         let cfg = lock_or_recover(&self.config).clone();
         if opts.keep_local || cfg.connection.keep_local_output {
             let mut m_opts = opts;
@@ -237,6 +237,8 @@ impl Controller {
             st.connected_since = now_secs();
             st.connected_by = opts.by.clone();
             st.auto_paused = false;
+            st.last_synced_volume = 100;
+            st.last_synced_mute = false;
         }
         lock_or_recover(&self.config).connection.last_peer = peer.id.clone();
         self.remember_peer(peer);
@@ -281,7 +283,19 @@ impl Controller {
             })
     }
 
-    fn create_outbound_capture(
+    fn unload_existing_null_sinks(&self, sink_name: &str) {
+        if let Ok(modules) = self.backend.modules() {
+            for m in modules {
+                if m.name == "module-null-sink"
+                    && m.arg("sink_name").as_deref() == Some(sink_name)
+                {
+                    let _ = self.backend.unload_module(m.id, true);
+                }
+            }
+        }
+    }
+
+    pub(super) fn create_outbound_capture(
         &self,
         sink_name: &str,
         description: &str,
@@ -291,6 +305,7 @@ impl Controller {
         #[cfg(test)]
         if let Some(factory) = lock_or_recover(&self.capture_factory_override).clone() {
             if self.capture_creates_null_sink.load(Ordering::Acquire) {
+                self.unload_existing_null_sinks(sink_name);
                 let clean_desc = crate::util::slugify(description, 48);
                 let module_id = self
                     .backend
@@ -324,6 +339,7 @@ impl Controller {
 
         #[cfg(target_os = "linux")]
         {
+            self.unload_existing_null_sinks(sink_name);
             let clean_desc = crate::util::slugify(description, 48);
             let module_id = self
                 .backend
@@ -418,6 +434,10 @@ impl Controller {
 
         let (capture, module_id) =
             self.create_outbound_capture(&sink_name, &peer.display_name(), profile.frame_ms())?;
+        if module_id > 0 {
+            self.backend.set_sink_volume(&sink_name, 100);
+            self.backend.set_sink_mute(&sink_name, false);
+        }
         let handle = match self.sht3_manager.start_outbound(outbound_cfg, capture) {
             Ok(h) => h,
             Err(e) => {
@@ -467,6 +487,8 @@ impl Controller {
             st.connected_since = now_secs();
             st.connected_by = opts.by.clone();
             st.auto_paused = false;
+            st.last_synced_volume = 100;
+            st.last_synced_mute = false;
         }
         lock_or_recover(&self.config).connection.last_peer = peer.id.clone();
         self.remember_peer(peer);
@@ -553,6 +575,7 @@ impl Controller {
         if peers.len() == 1 && !opts.keep_local {
             return self.connect_internal(&peers[0], opts);
         }
+        self.reload_from_disk_locked();
         self.ensure_backend()?;
         let cfg = lock_or_recover(&self.config).clone();
         let resolved_peers: Vec<Peer> = peers
@@ -669,6 +692,10 @@ impl Controller {
                             return Err(e);
                         }
                     };
+                    if module_id > 0 {
+                        self.backend.set_sink_volume(&sname, 100);
+                        self.backend.set_sink_mute(&sname, false);
+                    }
                     let handle = match self.sht3_manager.start_outbound(outbound_cfg, capture) {
                         Ok(h) => h,
                         Err(e) => {
@@ -866,7 +893,7 @@ impl Controller {
         stop_android: bool,
     ) -> Result<serde_json::Value, ControllerError> {
         let _op_guard = lock_or_recover(&self.connect_lock);
-        self.reload_state_for_op();
+        self.reload_from_disk_locked();
         let cfg_restore = lock_or_recover(&self.config).connection.restore_default;
         self.disconnect_internal(
             forget,
@@ -1036,11 +1063,7 @@ impl Controller {
         if st.connected_peer == "web-broadcast" || !st.is_connected() {
             return serde_json::Value::Null;
         }
-        let transport = if self.sht3_outbound_active() {
-            "gst-srtp"
-        } else {
-            "pa-tcp"
-        };
+        let transport = self.connection_transport_label(&st);
         serde_json::json!({
             "connected": st.is_connected(),
             "peer_id": st.connected_peer,

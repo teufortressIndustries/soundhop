@@ -9,7 +9,7 @@ mod session;
 mod volume;
 mod web;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,9 @@ use thiserror::Error;
 use crate::android::{AndroidCaptureSession, AndroidManager};
 use crate::backend::{create_backend, AudioBackend, Module};
 use crate::config::{is_paired_security_mode, Config};
-use crate::constants::{PROTOCOL_VERSION, SINK_PREFIX, SOURCE_PREFIX, VERSION};
+use crate::constants::{
+    PROTOCOL_VERSION, SINK_PREFIX, SOURCE_PREFIX, VERSION, WEB_BROADCAST_SINK_NAME,
+};
 use crate::discovery::{BeaconV3Meta, Peer};
 use crate::pairing::TrustedPeer;
 use crate::state::{KnownPeer, PairedPeer, State};
@@ -103,7 +105,7 @@ pub struct Controller {
     pub web_broadcast: Arc<WebBroadcastManager>,
     pub(super) sht3_outbounds: Mutex<HashMap<String, OutboundSessionHandle>>,
     pub(super) sht3_mode_active: AtomicBool,
-    pub(super) peer_v3_meta: Mutex<HashMap<String, BeaconV3Meta>>,
+    pub(super) peer_v3_meta: Mutex<HashMap<String, (BeaconV3Meta, std::time::Instant)>>,
     #[cfg(test)]
     pub(super) playback_factory_override: Mutex<Option<PlaybackEndpointFactory>>,
     #[cfg(test)]
@@ -179,15 +181,55 @@ impl Controller {
         if peer_id.trim().is_empty() || meta.is_empty() {
             return;
         }
-        lock_or_recover(&self.peer_v3_meta).insert(peer_id.to_string(), meta);
+        lock_or_recover(&self.peer_v3_meta)
+            .insert(peer_id.to_string(), (meta, std::time::Instant::now()));
     }
 
     pub fn peer_v3_meta(&self, peer_id: &str) -> Option<BeaconV3Meta> {
-        lock_or_recover(&self.peer_v3_meta).get(peer_id).cloned()
+        lock_or_recover(&self.peer_v3_meta)
+            .get(peer_id)
+            .map(|(m, _)| m.clone())
+    }
+
+    pub fn prune_stale_peer_v3_meta(&self, max_age: std::time::Duration) {
+        let active_ids: HashSet<String> = {
+            let st = lock_or_recover(&self.state);
+            let mut ids = HashSet::new();
+            if st.is_connected() && !st.connected_peer.is_empty() {
+                ids.insert(st.connected_peer.clone());
+            }
+            for sess in &st.multiroom_peers {
+                ids.insert(sess.peer_id.clone());
+            }
+            ids
+        };
+        lock_or_recover(&self.peer_v3_meta)
+            .retain(|id, (_, seen)| seen.elapsed() <= max_age || active_ids.contains(id));
     }
 
     pub fn is_v3_active(&self) -> bool {
         self.sht3_manager.listener_addr().is_some()
+    }
+
+    /// Build required firewall ports including any active ad-hoc Web Broadcast session.
+    pub fn firewall_ports(&self) -> crate::firewall::FirewallPorts {
+        let cfg = lock_or_recover(&self.config).clone();
+        let wb = self.web_broadcast.status();
+        if wb.active {
+            let web_port = if wb.http_port > 0 {
+                wb.http_port
+            } else {
+                cfg.sharing.web_port
+            };
+            let rtc_port = if wb.webrtc_udp_port > 0 {
+                wb.webrtc_udp_port
+            } else {
+                cfg.sharing.webrtc_port
+            };
+            crate::firewall::FirewallPorts::from_config_with_web(&cfg, true, web_port, rtc_port)
+        } else {
+            crate::firewall::FirewallPorts::from_config(&cfg)
+        }
     }
 
     pub fn is_legacy_pa_disabled(&self) -> bool {
@@ -199,6 +241,37 @@ impl Controller {
     pub fn sht3_outbound_active(&self) -> bool {
         let guard = lock_or_recover(&self.sht3_outbounds);
         !guard.is_empty() && guard.values().all(OutboundSessionHandle::is_running)
+    }
+
+    /// Returns `true` only when every connected room uses an active encrypted SHT3 session.
+    pub fn all_connected_peers_sht3(&self, st: &State) -> bool {
+        if !st.is_connected() || st.connected_peer == "web-broadcast" {
+            return false;
+        }
+        let guard = lock_or_recover(&self.sht3_outbounds);
+        if guard.is_empty() {
+            return false;
+        }
+        if !st.multiroom_peers.is_empty() {
+            st.multiroom_peers
+                .iter()
+                .all(|sess| guard.get(&sess.peer_id).is_some_and(OutboundSessionHandle::is_running))
+        } else {
+            guard
+                .get(&st.connected_peer)
+                .is_some_and(OutboundSessionHandle::is_running)
+        }
+    }
+
+    /// Transport label for the active session: `"gst-srtp"`, `"mixed"`, or `"pa-tcp"`.
+    pub fn connection_transport_label(&self, st: &State) -> &'static str {
+        if self.all_connected_peers_sht3(st) {
+            "gst-srtp"
+        } else if self.sht3_outbound_active() {
+            "mixed"
+        } else {
+            "pa-tcp"
+        }
     }
 
     pub fn has_dead_sht3_session(&self) -> bool {
@@ -325,6 +398,13 @@ impl Controller {
         let Ok(_op_guard) = self.connect_lock.try_lock() else {
             return;
         };
+        self.reload_from_disk_locked();
+    }
+
+    pub(super) fn reload_from_disk_locked(&self) {
+        if !*lock_or_recover(&self.save_enabled) {
+            return;
+        }
         let cfg_path = self
             .config_path
             .clone()
@@ -356,49 +436,36 @@ impl Controller {
         let Ok(mut disk_state) = State::try_load(self.state_path.as_deref()) else {
             return;
         };
-        let mut guard = lock_or_recover(&self.state);
-        for (k, v) in &guard.known_peers {
-            if !is_own_non_loopback_ip(&v.host) {
-                match disk_state.known_peers.get_mut(k) {
-                    Some(disk_peer) => {
-                        if v.last_seen >= disk_peer.last_seen {
-                            *disk_peer = v.clone();
+        let trusted_snapshot = {
+            let mut guard = lock_or_recover(&self.state);
+            for (k, v) in &guard.known_peers {
+                if !is_own_non_loopback_ip(&v.host) {
+                    match disk_state.known_peers.get_mut(k) {
+                        Some(disk_peer) => {
+                            if v.last_seen >= disk_peer.last_seen {
+                                *disk_peer = v.clone();
+                            }
                         }
-                    }
-                    None => {
-                        disk_state.known_peers.insert(k.clone(), v.clone());
+                        None => {
+                            disk_state.known_peers.insert(k.clone(), v.clone());
+                        }
                     }
                 }
             }
-        }
-        if disk_state.connected_peer == guard.connected_peer
-            && disk_state.connected_sink == guard.connected_sink
-            && guard.last_synced_volume >= 0
-        {
-            disk_state.last_synced_volume = guard.last_synced_volume;
-            disk_state.last_synced_mute = guard.last_synced_mute;
-        }
-        *guard = disk_state;
-    }
-
-    pub(super) fn reload_state_for_op(&self) {
-        if !*lock_or_recover(&self.save_enabled) {
-            return;
-        }
-        if let Ok(disk_cfg) = Config::load(self.config_path.as_deref()) {
-            *lock_or_recover(&self.config) = disk_cfg;
-        }
-        let mut disk_state = State::load(self.state_path.as_deref());
-        let mut guard = lock_or_recover(&self.state);
-        for (k, v) in &guard.known_peers {
-            if !is_own_non_loopback_ip(&v.host) {
-                disk_state
-                    .known_peers
-                    .entry(k.clone())
-                    .or_insert_with(|| v.clone());
+            if disk_state.connected_peer == guard.connected_peer
+                && disk_state.connected_sink == guard.connected_sink
+                && guard.last_synced_volume >= 0
+            {
+                disk_state.last_synced_volume = guard.last_synced_volume;
+                disk_state.last_synced_mute = guard.last_synced_mute;
             }
-        }
-        *guard = disk_state;
+            let trusted = disk_state.trusted_peers.clone();
+            *guard = disk_state;
+            trusted
+        };
+        self.pairing_manager()
+            .trust_store()
+            .sync_from(&trusted_snapshot);
     }
 
     pub fn save(&self) {
@@ -543,7 +610,7 @@ impl Controller {
                 "port": st.connected_port,
                 "sink": st.connected_sink,
                 "module": st.connected_module,
-                "transport": if sht3_out_active { "gst-srtp" } else { "pa-tcp" },
+                "transport": self.connection_transport_label(&st),
                 "multiroom": st.is_multiroom(),
                 "multiroom_peers": st.multiroom_peers,
                 "keep_local": st.keep_local,
@@ -739,7 +806,7 @@ impl Controller {
             }
             self.sht3_mode_active.store(false, Ordering::Release);
             actions.push("cleaned up orphaned SRTP session handles".to_string());
-        } else if st_snap.is_connected() && !self.sht3_outbound_active() {
+        } else if st_snap.is_connected() && !self.all_connected_peers_sht3(&st_snap) {
             let sink_ok = self
                 .backend
                 .sink_exists(&st_snap.connected_sink)
@@ -800,6 +867,66 @@ impl Controller {
                 ));
             }
         }
+        if let Ok(_op_guard) = self.connect_lock.try_lock() {
+            let st_cur = lock_or_recover(&self.state).clone();
+            let web_active = self.web_broadcast.is_active();
+            let mut tracked_ids = HashSet::new();
+            if st_cur.is_connected() {
+                if st_cur.connected_module > 0 {
+                    tracked_ids.insert(st_cur.connected_module);
+                }
+                for sess in &st_cur.multiroom_peers {
+                    if sess.module_id > 0 {
+                        tracked_ids.insert(sess.module_id);
+                    }
+                }
+            }
+            if web_active && st_cur.web_null_module > 0 {
+                tracked_ids.insert(st_cur.web_null_module);
+            }
+            let mut removed_nulls = Vec::new();
+            if let Ok(mods) = self.backend.modules() {
+                for m in mods {
+                    if m.name != "module-null-sink" {
+                        continue;
+                    }
+                    let Some(sn) = m.arg("sink_name") else {
+                        continue;
+                    };
+                    if !sn.starts_with(SINK_PREFIX) || sn.starts_with("soundhop_rem_mic_sink_") {
+                        continue;
+                    }
+                    if sn == WEB_BROADCAST_SINK_NAME && web_active {
+                        continue;
+                    }
+                    if tracked_ids.contains(&m.id) {
+                        continue;
+                    }
+                    if let Ok(true) = self.backend.unload_module(m.id, true) {
+                        removed_nulls.push(m.id);
+                    }
+                }
+            }
+            if !removed_nulls.is_empty() {
+                actions.push(format!(
+                    "cleaned up orphaned null-sink modules {removed_nulls:?}"
+                ));
+                if !st_cur.is_connected()
+                    && cfg_snap.connection.restore_default
+                    && self
+                        .backend
+                        .default_sink()
+                        .unwrap_or_default()
+                        .starts_with(SINK_PREFIX)
+                {
+                    let cand = self.local_default_candidate(&st_cur.previous_default_sink);
+                    if !cand.is_empty() {
+                        let _ = self.backend.set_default_sink(&cand);
+                    }
+                }
+            }
+        }
+        self.prune_stale_peer_v3_meta(std::time::Duration::from_secs(120));
         if !actions.is_empty() {
             self.log_line(
                 "INFO",
@@ -873,6 +1000,82 @@ impl Controller {
     pub fn find_module(&self, module_id: u32) -> Option<Module> {
         self.backend.module(module_id).ok().flatten()
     }
+}
+
+/// Build a redacted bug-report JSON bundle shared by the CLI and GUI.
+pub fn build_bug_report_bundle(
+    cfg: &Config,
+    mut st: serde_json::Value,
+    fw: crate::firewall::FirewallState,
+    svc: serde_json::Value,
+    recent_logs: Vec<String>,
+    status_ipc_error: Option<String>,
+) -> serde_json::Value {
+    let mut live_token: Option<String> = None;
+    if let Some(wb) = st.get_mut("web_broadcast").and_then(|v| v.as_object_mut()) {
+        live_token = wb
+            .remove("token")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.is_empty());
+    }
+    let redact = |s: &str| -> String {
+        let mut out = crate::util::redact_web_tokens_in_text(s);
+        if let Some(ref tok) = live_token {
+            out = out.replace(tok, "REDACTED");
+        }
+        out
+    };
+    if let Some(wb) = st.get_mut("web_broadcast").and_then(|v| v.as_object_mut()) {
+        if let Some(s) = wb.get("localhost_url").and_then(|v| v.as_str()) {
+            wb.insert(
+                "localhost_url".to_string(),
+                serde_json::Value::String(redact(s)),
+            );
+        }
+        if let Some(urls) = wb.get_mut("urls").and_then(|v| v.as_array_mut()) {
+            for url in urls.iter_mut() {
+                if let Some(s) = url.as_str() {
+                    *url = serde_json::Value::String(redact(s));
+                }
+            }
+        }
+    }
+    let redacted_logs: Vec<String> = recent_logs.into_iter().map(|line| redact(&line)).collect();
+
+    let sanitized_config = serde_json::json!({
+        "device_name": cfg.device.name,
+        "sharing_enabled": cfg.sharing.enabled,
+        "sharing_port": cfg.sharing.port,
+        "sharing_security": cfg.sharing.security,
+        "has_psk_hash": !cfg.sharing.psk_hash.is_empty(),
+        "auto_connect": cfg.connection.auto_connect,
+        "disconnect_on_quit": cfg.connection.disconnect_on_quit,
+        "keep_local_output": cfg.connection.keep_local_output,
+        "latency_ms": cfg.connection.latency_ms,
+        "discovery_mdns": cfg.discovery.mdns,
+        "discovery_udp": cfg.discovery.udp,
+        "discovery_port": cfg.discovery.port,
+        "routing_default_mode": cfg.routing.default_mode,
+    });
+
+    let mut bundle = serde_json::json!({
+        "version": VERSION,
+        "protocol": PROTOCOL_VERSION,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "config_path": crate::util::config_path().to_string_lossy(),
+        "state_path": crate::util::state_path().to_string_lossy(),
+        "log_path": crate::util::log_path().to_string_lossy(),
+        "config": sanitized_config,
+        "status": st,
+        "firewall": fw,
+        "service": svc,
+        "recent_logs": redacted_logs,
+    });
+    if let Some(err) = status_ipc_error {
+        bundle["status_ipc_error"] = serde_json::Value::String(err);
+    }
+    bundle
 }
 
 #[cfg(test)]
@@ -1424,5 +1627,289 @@ mod tests {
         let st_connected_missing = ctrl.status(None);
         assert_eq!(st_connected_missing["connection"]["sink_present"], false);
         assert_eq!(st_connected_missing["volume"]["sink"], "nonexistent-sink");
+    }
+
+    #[test]
+    fn test_reconcile_sweeps_untracked_null_sinks_and_create_capture_replaces_duplicates() {
+        use crate::backend::linux::LinuxAudioBackend;
+        use crate::transport::CaptureEndpoint;
+
+        let unloaded = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let unloaded_c = Arc::clone(&unloaded);
+        let runner = Arc::new(MockRunner::new(move |args, _| {
+            let joined = args.join(" ");
+            if args.get(1).map(|s| s.as_str()) == Some("unload-module") {
+                if let Some(id) = args.get(2).and_then(|s| s.parse::<u32>().ok()) {
+                    unloaded_c.lock().unwrap().push(id);
+                }
+            }
+            let stdout = if joined.contains("info") {
+                "Server Name: PulseAudio (on PipeWire 1.2.0)\nDefault Sink: alsa_output.pci\n"
+                    .to_string()
+            } else if joined.contains("list short modules") {
+                "100\tmodule-null-sink\tsink_name=soundhop_pbjj_b84fd5\n\
+                 101\tmodule-null-sink\tsink_name=soundhop_pbjj_b84fd5\n\
+                 102\tmodule-null-sink\tsink_name=soundhop_pbjj_b84fd5\n\
+                 103\tmodule-null-sink\tsink_name=soundhop_rem_mic_sink_desk\n"
+                    .to_string()
+            } else if joined.contains("list short sinks") {
+                "1\talsa_output.pci\tPipeWire\ts16le 2ch 48000Hz\tRUNNING\n\
+                 2\tsoundhop_pbjj_b84fd5\tmodule-null-sink\tfloat32le 2ch 48000Hz\tRUNNING\n"
+                    .to_string()
+            } else if joined.contains("load-module module-null-sink") {
+                "200\n".to_string()
+            } else {
+                String::new()
+            };
+            Ok(CommandResult {
+                args: args.to_vec(),
+                returncode: 0,
+                stdout,
+                stderr: String::new(),
+            })
+        }));
+
+        let mut cfg = Config::default();
+        cfg.sharing.enabled = false;
+        let mut st = State::default();
+        st.connected_peer = "pbjj".to_string();
+        st.connected_sink = "soundhop_pbjj_b84fd5".to_string();
+        st.connected_module = 102;
+        let ctrl = Controller::new(
+            Some(cfg),
+            Some(st),
+            Some(Arc::new(LinuxAudioBackend::with_runner(runner))),
+            None,
+            None,
+            false,
+        );
+        ctrl.set_save_enabled(false);
+        ctrl.set_capture_creates_null_sink(true);
+        ctrl.set_capture_factory(Arc::new(|| {
+            Ok(CaptureEndpoint::TestSineWave {
+                freq_hz: 440.0,
+                netsim: None,
+            })
+        }));
+
+        let rec = ctrl.reconcile();
+        assert!(rec["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a.as_str().is_some_and(|s| s.contains("orphaned null-sink"))));
+        // 103 is swept by cleanup_orphaned_remote_mic_modules; 100 and 101 by the null-sink sweep; 102 is active.
+        assert_eq!(*unloaded.lock().unwrap(), vec![103, 100, 101]);
+
+        unloaded.lock().unwrap().clear();
+        let (_cap, new_id) = ctrl
+            .create_outbound_capture("soundhop_pbjj_b84fd5", "pbjj", 20)
+            .unwrap();
+        assert_eq!(new_id, 200);
+        assert_eq!(*unloaded.lock().unwrap(), vec![100, 101, 102]);
+    }
+
+    #[test]
+    fn test_reload_from_disk_syncs_revoked_trust_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let st_path = dir.path().join("state.json");
+        let kept = TrustedPeer {
+            device_id: "kept-peer".to_string(),
+            display_name: "Kept".to_string(),
+            ed25519_pub: [0x11u8; 32],
+            pairwise_secret: [0x22u8; 32],
+            fingerprint: "1111-1111-1111-1111".to_string(),
+            paired_at: 100.0,
+        };
+        let revoked = TrustedPeer {
+            device_id: "revoked-peer".to_string(),
+            display_name: "Revoked".to_string(),
+            ed25519_pub: [0x33u8; 32],
+            pairwise_secret: [0x44u8; 32],
+            fingerprint: "2222-2222-2222-2222".to_string(),
+            paired_at: 101.0,
+        };
+
+        let mut st = State::default();
+        st.upsert_trusted_peer(kept.clone());
+        st.upsert_trusted_peer(revoked.clone());
+        Config::default().save(Some(&cfg_path)).unwrap();
+        st.save(Some(&st_path)).unwrap();
+
+        let ctrl = Controller::new(
+            None,
+            None,
+            Some(Arc::new(crate::backend::linux::LinuxAudioBackend::with_runner(Arc::new(MockRunner::new(|args, _| Ok(CommandResult { args: args.to_vec(), returncode: 0, stdout: String::new(), stderr: String::new() })))))),
+            Some(cfg_path),
+            Some(st_path.clone()),
+            false,
+        );
+        ctrl.pairing_manager()
+            .trust_store()
+            .sync_from(&st.trusted_peers);
+        assert!(ctrl.pairing_manager().trust_store().contains("kept-peer"));
+        assert!(ctrl
+            .pairing_manager()
+            .trust_store()
+            .contains("revoked-peer"));
+
+        // External process removes revoked-peer from state.json (changes file size -> stamp changes).
+        let mut disk_st = State::load(Some(&st_path));
+        disk_st.trusted_peers.retain(|p| p.device_id != "revoked-peer");
+        disk_st.save(Some(&st_path)).unwrap();
+
+        ctrl.reload_from_disk();
+        assert!(ctrl.pairing_manager().trust_store().contains("kept-peer"));
+        assert!(!ctrl
+            .pairing_manager()
+            .trust_store()
+            .contains("revoked-peer"));
+    }
+
+    #[test]
+    fn test_prune_stale_peer_v3_meta_keeps_connected_peer() {
+        let ctrl = Controller::new(
+            Some(Config::default()),
+            Some(State::default()),
+            Some(Arc::new(crate::backend::linux::LinuxAudioBackend::with_runner(Arc::new(MockRunner::new(|args, _| Ok(CommandResult { args: args.to_vec(), returncode: 0, stdout: String::new(), stderr: String::new() })))))),
+            None,
+            None,
+            false,
+        );
+        ctrl.set_save_enabled(false);
+        let meta = BeaconV3Meta {
+            v3_port: Some(4714),
+            pair_port: Some(4715),
+            pub_fp: None,
+            caps: vec!["gst-srtp".to_string()],
+        };
+        ctrl.remember_peer_v3_meta("stale-peer", meta.clone());
+        ctrl.remember_peer_v3_meta("active-peer", meta);
+        {
+            let mut st = lock_or_recover(&ctrl.state);
+            st.connected_peer = "active-peer".to_string();
+            st.connected_sink = "soundhop_active".to_string();
+        }
+        ctrl.prune_stale_peer_v3_meta(std::time::Duration::ZERO);
+        assert!(ctrl.peer_v3_meta("stale-peer").is_none());
+        assert!(ctrl.peer_v3_meta("active-peer").is_some());
+    }
+
+    #[cfg(feature = "gstreamer")]
+    #[test]
+    fn test_mixed_multiroom_reports_mixed_transport_label() {
+        use std::net::TcpListener;
+        use crate::state::ActivePeerSession;
+        use crate::transport::PlaybackEndpoint;
+
+        let free_port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut srv_cfg = Config::default();
+        srv_cfg.device.id = "srv-mix".to_string();
+        srv_cfg.sharing.security = "paired".to_string();
+        srv_cfg.sharing.v3_port = free_port;
+        srv_cfg.sharing.rtp_port = 0;
+        let srv = Controller::new(
+            Some(srv_cfg),
+            Some(State::default()),
+            Some(Arc::new(crate::backend::linux::LinuxAudioBackend::with_runner(Arc::new(MockRunner::new(|args, _| Ok(CommandResult { args: args.to_vec(), returncode: 0, stdout: String::new(), stderr: String::new() })))))),
+            None,
+            None,
+            false,
+        );
+        srv.set_save_enabled(false);
+        srv.set_playback_factory(Arc::new(|_| {
+            Ok(PlaybackEndpoint::TestAppSink(Arc::new(Mutex::new(
+                Vec::new(),
+            ))))
+        }));
+        let k = [0x66u8; 32];
+        srv.record_trusted_peer(TrustedPeer {
+            device_id: "cli-mix".to_string(),
+            display_name: "Client".to_string(),
+            ed25519_pub: [0x11u8; 32],
+            pairwise_secret: k,
+            fingerprint: "1111-1111-1111-1111".to_string(),
+            paired_at: 100.0,
+        });
+        srv.start_listener(Some(false)).unwrap();
+        let bound_port = srv.sht3_manager.listener_addr().unwrap().port();
+
+        let mut cli_cfg = Config::default();
+        cli_cfg.device.id = "cli-mix".to_string();
+        cli_cfg.audio.profile = "pcm-lossless".to_string();
+        let cli = Controller::new(
+            Some(cli_cfg),
+            Some(State::default()),
+            Some(Arc::new(crate::backend::linux::LinuxAudioBackend::with_runner(Arc::new(MockRunner::new(|args, _| Ok(CommandResult { args: args.to_vec(), returncode: 0, stdout: String::new(), stderr: String::new() })))))),
+            None,
+            None,
+            false,
+        );
+        cli.set_save_enabled(false);
+        cli.set_capture_factory(Arc::new(|| {
+            Ok(CaptureEndpoint::TestSineWave {
+                freq_hz: 440.0,
+                netsim: None,
+            })
+        }));
+        cli.record_trusted_peer(TrustedPeer {
+            device_id: "srv-mix".to_string(),
+            display_name: "SRTP Room".to_string(),
+            ed25519_pub: [0x22u8; 32],
+            pairwise_secret: k,
+            fingerprint: "2222-2222-2222-2222".to_string(),
+            paired_at: 100.0,
+        });
+        cli.remember_peer_v3_meta(
+            "srv-mix",
+            BeaconV3Meta {
+                v3_port: Some(bound_port),
+                pair_port: Some(4715),
+                pub_fp: Some("2222-2222-2222-2222".to_string()),
+                caps: vec!["gst-srtp".to_string(), "pcm".to_string()],
+            },
+        );
+        let peer = Peer {
+            id: "srv-mix".to_string(),
+            name: "SRTP Room".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 4713,
+            version: VERSION.to_string(),
+            protocol: PROTOCOL_VERSION,
+            security: "paired".to_string(),
+            platform: "linux".to_string(),
+            last_seen: now_secs(),
+            source: "udp".to_string(),
+            rtt_ms: None,
+        };
+        cli.connect(&peer, ConnectOptions::default()).unwrap();
+        let st_pure = lock_or_recover(&cli.state).clone();
+        assert!(cli.all_connected_peers_sht3(&st_pure));
+        assert_eq!(cli.connection_transport_label(&st_pure), "gst-srtp");
+
+        // Add a second PA-TCP room to multiroom_peers -> must report "mixed", not "gst-srtp".
+        {
+            let mut st = lock_or_recover(&cli.state);
+            st.multiroom_peers.push(ActivePeerSession {
+                peer_id: "pa-room".to_string(),
+                name: "PA Room".to_string(),
+                host: "192.168.1.99".to_string(),
+                port: 4713,
+                sink_name: "soundhop_pa".to_string(),
+                module_id: 77,
+            });
+        }
+        let st_mixed = lock_or_recover(&cli.state).clone();
+        assert!(!cli.all_connected_peers_sht3(&st_mixed));
+        assert_eq!(cli.connection_transport_label(&st_mixed), "mixed");
+
+        cli.disconnect(false, Some(false), false, Some(false), false, false)
+            .unwrap();
+        srv.stop_listener(Some(false)).unwrap();
     }
 }

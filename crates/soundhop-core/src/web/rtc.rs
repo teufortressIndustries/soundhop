@@ -318,8 +318,8 @@ impl RtcMuxHandle {
         })?;
 
         // Only start the lazy GStreamer broadcast pipeline after SDP validation succeeds.
+        // Keep Potato Mode client-side so one listener cannot alter shared opusenc for others.
         let listener_guard = self.runtime.acquire_listener()?;
-        self.runtime.set_potato_mode(req.potato);
 
         let peer_id = format!("rtc-{}", self.next_peer_seq.fetch_add(1, Ordering::Relaxed));
         let label = req
@@ -636,13 +636,8 @@ impl MuxState {
     fn broadcast_opus_frame(&mut self, frame: &Arc<BroadcastFrame>) -> bool {
         let mut any_sent = false;
         let mut failed_peers = Vec::new();
-        let mut peer_ids: Vec<String> = self.peers.keys().cloned().collect();
-        peer_ids.sort_unstable();
 
-        for peer_id in peer_ids {
-            let Some(peer) = self.peers.get_mut(&peer_id) else {
-                continue;
-            };
+        for (peer_id, peer) in self.peers.iter_mut() {
             if !peer.is_handshake_complete() {
                 continue;
             }
@@ -684,7 +679,7 @@ impl MuxState {
             if keep_alive {
                 any_sent = true;
             } else {
-                failed_peers.push(peer_id);
+                failed_peers.push(peer_id.clone());
             }
         }
 

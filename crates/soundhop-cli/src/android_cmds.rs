@@ -10,7 +10,7 @@ use soundhop_core::util::{
     install_signal_handlers, lock_or_recover, notify, signal_stop_requested,
 };
 #[cfg(feature = "gui")]
-use soundhop_gui::open_android_wizard;
+use soundhop_gui::{open_control_center, GuiTab};
 
 use crate::core_cmds::try_ipc;
 use crate::parser::AndroidArgs;
@@ -59,7 +59,7 @@ pub fn handle_android(controller: &Arc<Controller>, args: &AndroidArgs, json_out
         "wizard" | "gui" => {
             #[cfg(feature = "gui")]
             {
-                match open_android_wizard(Arc::clone(controller)) {
+                match open_control_center(Arc::clone(controller), GuiTab::Phone) {
                     Ok(()) => {
                         if json_out {
                             print_json(&serde_json::json!({ "ok": true }));

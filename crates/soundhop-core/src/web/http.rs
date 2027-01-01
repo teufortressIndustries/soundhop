@@ -452,7 +452,7 @@ fn handle_connection(stream: TcpStream, peer_addr: SocketAddr, ctx: &ServerConte
             }
         }
         Some(host) => {
-            if !is_valid_host(host, ctx.local_port, stream_local_ip, ctx.bind_ip) {
+            if !is_valid_host(host, is_tls, ctx.local_port, stream_local_ip, ctx.bind_ip) {
                 let _ = send_json_error(&mut http_stream, 403, "Forbidden", "invalid Host header");
                 return;
             }
@@ -1095,6 +1095,7 @@ fn parse_authority(raw: &str) -> Option<(&str, Option<u16>)> {
 
 fn is_allowed_authority(
     authority: &str,
+    is_tls: bool,
     local_port: u16,
     stream_local_ip: Option<IpAddr>,
     bind_ip: IpAddr,
@@ -1102,11 +1103,25 @@ fn is_allowed_authority(
     let Some((host, port_opt)) = parse_authority(authority) else {
         return false;
     };
-    if port_opt.unwrap_or(80) != local_port {
+    let default_port = if is_tls { 443 } else { 80 };
+    if port_opt.unwrap_or(default_port) != local_port {
         return false;
     }
-    if host.eq_ignore_ascii_case("localhost") {
+    let host_clean = host.trim_end_matches('.');
+    if host_clean.eq_ignore_ascii_case("localhost") {
         return true;
+    }
+    let local_name = crate::web::hostname_name();
+    let local_clean = local_name.trim().trim_end_matches('.');
+    if !local_clean.is_empty() && !local_clean.eq_ignore_ascii_case("localhost") {
+        if host_clean.eq_ignore_ascii_case(local_clean) {
+            return true;
+        }
+        if !local_clean.ends_with(".local")
+            && host_clean.eq_ignore_ascii_case(&format!("{local_clean}.local"))
+        {
+            return true;
+        }
     }
     let Ok(parsed_ip) = host.parse::<IpAddr>() else {
         return false;
@@ -1129,11 +1144,12 @@ fn is_allowed_authority(
 
 fn is_valid_host(
     host: &str,
+    is_tls: bool,
     local_port: u16,
     stream_local_ip: Option<IpAddr>,
     bind_ip: IpAddr,
 ) -> bool {
-    is_allowed_authority(host, local_port, stream_local_ip, bind_ip)
+    is_allowed_authority(host, is_tls, local_port, stream_local_ip, bind_ip)
 }
 
 fn is_valid_origin(
@@ -1153,6 +1169,7 @@ fn is_valid_origin(
     }
     is_allowed_authority(
         &trimmed[expected_prefix.len()..],
+        is_tls,
         local_port,
         stream_local_ip,
         bind_ip,
@@ -1678,6 +1695,45 @@ mod tests {
 
         http2.stop();
         mgr2.stop();
+    }
+
+    #[test]
+    fn https_443_default_port_and_local_hostname_allowed() {
+        let local_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let bind_ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+
+        // HTTPS on port 443 with omitted port succeeds.
+        assert!(is_valid_host("localhost", true, 443, local_ip, bind_ip));
+        assert!(is_valid_host("127.0.0.1", true, 443, local_ip, bind_ip));
+        assert!(is_valid_origin(
+            "https://localhost",
+            true,
+            443,
+            local_ip,
+            bind_ip
+        ));
+        // Plain HTTP on port 443 with omitted port (defaults to 80) is rejected.
+        assert!(!is_valid_host("localhost", false, 443, local_ip, bind_ip));
+
+        // Machine hostname and <hostname>.local are accepted; unrelated names rejected.
+        let host = crate::web::hostname_name();
+        let host_clean = host.trim().trim_end_matches('.');
+        if !host_clean.is_empty() && !host_clean.eq_ignore_ascii_case("localhost") {
+            assert!(is_valid_host(host_clean, true, 443, local_ip, bind_ip));
+            if !host_clean.ends_with(".local") {
+                let mdns = format!("{host_clean}.local");
+                assert!(is_valid_host(&mdns, true, 443, local_ip, bind_ip));
+                assert!(is_valid_origin(
+                    &format!("https://{mdns}"),
+                    true,
+                    443,
+                    local_ip,
+                    bind_ip
+                ));
+            }
+        }
+        assert!(!is_valid_host("evil.example", true, 443, local_ip, bind_ip));
+        assert!(!is_valid_host("evil.local", true, 443, local_ip, bind_ip));
     }
 
     #[test]

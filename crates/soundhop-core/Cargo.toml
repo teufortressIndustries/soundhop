@@ -11,8 +11,6 @@ description = "Core library for SoundHop local network audio sharing, discovery,
 default = ["gstreamer"]
 gstreamer = [
     "dep:gstreamer",
-    "dep:gstreamer-audio",
-    "dep:gstreamer-rtp",
     "dep:gstreamer-app",
 ]
 
@@ -33,8 +31,6 @@ x25519-dalek.workspace = true
 chacha20poly1305.workspace = true
 zeroize.workspace = true
 gstreamer = { workspace = true, optional = true }
-gstreamer-audio = { workspace = true, optional = true }
-gstreamer-rtp = { workspace = true, optional = true }
 gstreamer-app = { workspace = true, optional = true }
 hex.workspace = true
 rand.workspace = true
@@ -55,7 +51,7 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 cpal.workspace = true
-windows-sys = { version = "0.59", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Console",
     "Win32_System_Registry",

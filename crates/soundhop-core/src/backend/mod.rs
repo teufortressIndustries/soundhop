@@ -3,7 +3,7 @@
 pub mod linux;
 pub mod windows;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -141,6 +141,7 @@ pub struct SourceTunnelParams<'a> {
     pub reconnect_delay_ms: u64,
     pub latency_ms: Option<u32>,
     pub extra_args: &'a [String],
+    pub cookie_path: Option<PathBuf>,
 }
 
 pub trait AudioBackend: Send + Sync {
@@ -227,7 +228,9 @@ pub trait AudioBackend: Send + Sync {
         port: u16,
         description: &str,
         local_source: &str,
+        cookie_path: Option<&Path>,
     ) -> Result<(Option<u32>, Option<u32>, u32, u32, String), BackendError>;
+    #[allow(clippy::too_many_arguments)]
     fn stop_send_mic_to_remote(
         &self,
         host: &str,
@@ -236,6 +239,7 @@ pub trait AudioBackend: Send + Sync {
         remote_remap_id: Option<u32>,
         local_tunnel_id: u32,
         local_loopback_id: u32,
+        cookie_path: Option<&Path>,
     );
     fn cleanup_orphaned_remote_mic_modules(&self) -> Result<Vec<u32>, BackendError>;
 

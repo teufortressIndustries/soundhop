@@ -149,11 +149,7 @@ impl Controller {
     fn sync_trust_store_from_state(&self) -> Arc<TrustStore> {
         let store = self.pairing_manager().trust_store();
         let state_peers = lock_or_recover(&self.state).trusted_peers.clone();
-        for peer in state_peers {
-            if !store.contains(&peer.device_id) {
-                store.upsert(peer);
-            }
-        }
+        store.sync_from(&state_peers);
         store
     }
 

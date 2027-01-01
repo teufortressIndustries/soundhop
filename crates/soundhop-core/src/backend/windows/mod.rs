@@ -6,7 +6,7 @@ pub mod protocol;
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use ipnet::IpNet;
 use sha2::{Digest, Sha256};
+
+use crate::util::{effective_allowed_networks, is_ip_allowed};
 
 use crate::backend::windows::audio::{
     list_audio_endpoint_names, list_audio_endpoints, WindowsLoopbackRecorder, WindowsPlayer,
@@ -534,7 +535,7 @@ impl AudioBackend for WindowsAudioBackend {
                         if stop_clone.load(Ordering::SeqCst) {
                             break;
                         }
-                        if sec_owned != "open" && !ip_allowed(&peer_addr.ip(), &nets_owned) {
+                        if sec_owned != "open" && !is_ip_allowed(&peer_addr.ip(), &nets_owned) {
                             continue;
                         }
                         let prev =
@@ -841,6 +842,7 @@ impl AudioBackend for WindowsAudioBackend {
         _port: u16,
         _description: &str,
         _local_source: &str,
+        _cookie_path: Option<&Path>,
     ) -> Result<(Option<u32>, Option<u32>, u32, u32, String), BackendError> {
         Err(BackendError::Message(
             "Microphone pass-through requires PipeWire/PulseAudio".to_string(),
@@ -855,6 +857,7 @@ impl AudioBackend for WindowsAudioBackend {
         _remote_remap_id: Option<u32>,
         _local_tunnel_id: u32,
         _local_loopback_id: u32,
+        _cookie_path: Option<&Path>,
     ) {
     }
 
@@ -968,37 +971,6 @@ fn send_remote_pa_volume(
     }
 
     Ok(())
-}
-
-fn effective_allowed_networks(allowed_networks: &[String]) -> Vec<String> {
-    if !allowed_networks.is_empty() {
-        return allowed_networks.to_vec();
-    }
-    let mut nets: Vec<String> = crate::constants::DEFAULT_LAN_NETWORKS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    nets.push("169.254.0.0/16".to_string());
-    nets.push("fe80::/10".to_string());
-    nets
-}
-
-fn ip_allowed(ip: &IpAddr, allowed_networks: &[String]) -> bool {
-    if ip.is_loopback() {
-        return true;
-    }
-    for net_str in allowed_networks {
-        if let Ok(net) = net_str.parse::<IpNet>() {
-            if net.contains(ip) {
-                return true;
-            }
-        } else if let Ok(single) = net_str.parse::<IpAddr>() {
-            if &single == ip {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 struct ClientSlotGuard(Arc<AtomicUsize>);
@@ -1429,17 +1401,16 @@ mod tests {
 
     #[test]
     fn test_windows_empty_allowed_networks_defaults_to_private_lan_acl() {
-        let nets = effective_allowed_networks(&[]);
-        assert!(ip_allowed(&"127.0.0.1".parse().unwrap(), &nets));
-        assert!(ip_allowed(&"192.168.1.42".parse().unwrap(), &nets));
-        assert!(ip_allowed(&"10.0.0.5".parse().unwrap(), &nets));
-        assert!(ip_allowed(&"172.16.5.1".parse().unwrap(), &nets));
-        assert!(ip_allowed(&"169.254.10.20".parse().unwrap(), &nets));
-        assert!(ip_allowed(&"fe80::1".parse().unwrap(), &nets));
-        // Public IPs must be rejected (fail-closed)
-        assert!(!ip_allowed(&"8.8.8.8".parse().unwrap(), &nets));
-        assert!(!ip_allowed(&"203.0.113.5".parse().unwrap(), &nets));
-        assert!(!ip_allowed(&"2001:db8::1".parse().unwrap(), &nets));
+        let active = vec!["192.168.1.0/24".to_string()];
+        let nets = crate::util::effective_allowed_networks_with_active(&[], &active);
+        assert!(is_ip_allowed(&"127.0.0.1".parse().unwrap(), &nets));
+        assert!(is_ip_allowed(&"192.168.1.42".parse().unwrap(), &nets));
+        assert!(is_ip_allowed(&"::ffff:192.168.1.42".parse().unwrap(), &nets));
+        assert!(!is_ip_allowed(&"10.0.0.5".parse().unwrap(), &nets));
+        assert!(!is_ip_allowed(&"172.16.5.1".parse().unwrap(), &nets));
+        assert!(!is_ip_allowed(&"8.8.8.8".parse().unwrap(), &nets));
+        assert!(!is_ip_allowed(&"203.0.113.5".parse().unwrap(), &nets));
+        assert!(!is_ip_allowed(&"2001:db8::1".parse().unwrap(), &nets));
     }
 
     #[test]

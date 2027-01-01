@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use soundhop_core::constants::{PROTOCOL_VERSION, VERSION};
-use soundhop_core::controller::Controller;
+use soundhop_core::controller::{build_bug_report_bundle, Controller};
 use soundhop_core::firewall::{
     detect_for_ports, open_ports, FirewallPorts, FirewallResult, FirewallState,
 };
 use soundhop_core::ipc::{is_running as ipc_is_running, request as ipc_request};
 use soundhop_core::service::{install as install_service, status as service_status};
-use soundhop_core::util::{config_path, local_addresses, log_path, state_path};
+use soundhop_core::util::local_addresses;
 
 use crate::ui::{error, header, info, lock_or_recover, ok, print_json, safe_print, warning};
 
@@ -221,7 +221,14 @@ fn collect_doctor_report(
         }
     }
 
-    let fw_ports = FirewallPorts::from_config(&cfg);
+    let fw_ports = if controller.web_broadcast.is_active() {
+        controller.firewall_ports()
+    } else if env.ipc_running() {
+        let live_status = env.ipc_request("status", serde_json::json!({}));
+        FirewallPorts::from_config_and_status(&cfg, live_status.as_ref())
+    } else {
+        FirewallPorts::from_config(&cfg)
+    };
     let mut fw = env.detect_firewall(&fw_ports);
     if fix && fw.active {
         let fw_res = env.open_firewall(&fw_ports);
@@ -302,7 +309,7 @@ fn collect_doctor_report(
     let addrs = env.local_addresses();
     let gstreamer = env.gstreamer_status();
     let tools = controller.android_tool_status();
-    let daemon_log_path = log_path();
+    let daemon_log_path = soundhop_core::util::log_path();
     let exit_ok = backend_ok && !fix_failed;
 
     let report = serde_json::json!({
@@ -360,9 +367,9 @@ fn collect_bug_report(controller: &Arc<Controller>, env: &dyn DoctorEnv) -> serd
         .ipc_request("status", serde_json::json!({}))
         .filter(|v| v.is_object() && v.get("ok").and_then(|o| o.as_bool()) != Some(false))
         .unwrap_or_else(|| controller.status(None));
-    let fw = env.detect_firewall(&FirewallPorts::from_config(&cfg));
+    let fw = env.detect_firewall(&FirewallPorts::from_config_and_status(&cfg, Some(&st)));
     let svc = env.service_status();
-    let daemon_log = log_path();
+    let daemon_log = soundhop_core::util::log_path();
     let recent_logs: Vec<String> = env
         .ipc_request("logs", serde_json::json!({ "lines": 50 }))
         .filter(|v| v.get("ok").and_then(|o| o.as_bool()) != Some(false))
@@ -383,36 +390,7 @@ fn collect_bug_report(controller: &Arc<Controller>, env: &dyn DoctorEnv) -> serd
                 .unwrap_or_default()
         });
 
-    let sanitized_config = serde_json::json!({
-        "device_name": cfg.device.name,
-        "sharing_enabled": cfg.sharing.enabled,
-        "sharing_port": cfg.sharing.port,
-        "sharing_security": cfg.sharing.security,
-        "has_psk_hash": !cfg.sharing.psk_hash.is_empty(),
-        "auto_connect": cfg.connection.auto_connect,
-        "disconnect_on_quit": cfg.connection.disconnect_on_quit,
-        "keep_local_output": cfg.connection.keep_local_output,
-        "latency_ms": cfg.connection.latency_ms,
-        "discovery_mdns": cfg.discovery.mdns,
-        "discovery_udp": cfg.discovery.udp,
-        "discovery_port": cfg.discovery.port,
-        "routing_default_mode": cfg.routing.default_mode,
-    });
-
-    serde_json::json!({
-        "version": VERSION,
-        "protocol": PROTOCOL_VERSION,
-        "os": std::env::consts::OS,
-        "arch": std::env::consts::ARCH,
-        "config_path": config_path().to_string_lossy(),
-        "state_path": state_path().to_string_lossy(),
-        "log_path": daemon_log.to_string_lossy(),
-        "config": sanitized_config,
-        "status": st,
-        "firewall": fw,
-        "service": svc,
-        "recent_logs": recent_logs,
-    })
+    build_bug_report_bundle(&cfg, st, fw, svc, recent_logs, None)
 }
 
 pub fn run_doctor(controller: &Arc<Controller>, fix: bool, json_out: bool) -> i32 {
@@ -986,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_bug_report_uses_live_daemon_ipc_and_preserves_web_tokens() {
+    fn test_collect_bug_report_uses_live_daemon_ipc_and_redacts_web_tokens() {
         let (_dir, ctrl) = make_test_controller(true);
         ctrl.config.lock().unwrap().sharing.psk_hash =
             "cli-secret-psk-hash-must-not-leak".to_string();
@@ -1022,26 +1000,27 @@ mod tests {
         let bundle = collect_bug_report(&ctrl, &env);
         let serialized = serde_json::to_string(&bundle).unwrap();
         assert!(!serialized.contains("cli-secret-psk-hash-must-not-leak"));
+        assert!(!serialized.contains("ipc-secret-tok"));
 
         assert_eq!(bundle["config"]["has_psk_hash"], true);
         assert_eq!(bundle["status"]["v3_active"], true);
         assert_eq!(bundle["status"]["peers"][0]["id"], "peer-1");
         assert_eq!(bundle["status"]["telemetry"]["rx_bytes"], 1234);
-        assert_eq!(bundle["status"]["web_broadcast"]["token"], "ipc-secret-tok");
+        assert!(bundle["status"]["web_broadcast"].get("token").is_none());
         assert_eq!(
             bundle["status"]["web_broadcast"]["localhost_url"],
-            "http://localhost:4717/#t=ipc-secret-tok"
+            "http://localhost:4717/#t=REDACTED"
         );
         assert_eq!(
             bundle["status"]["web_broadcast"]["urls"][0],
-            "http://192.168.1.42:4717/#t=ipc-secret-tok"
+            "http://192.168.1.42:4717/#t=REDACTED"
         );
         assert_eq!(
             bundle["recent_logs"],
             serde_json::json!([
                 "[daemon] warning line",
                 "android: connected",
-                "opened http://localhost:4717/#t=ipc-secret-tok&mode=rtc"
+                "opened http://localhost:4717/#t=REDACTED&mode=rtc"
             ])
         );
     }
@@ -1063,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_bug_report_preserves_web_broadcast_token() {
+    fn test_collect_bug_report_redacts_web_broadcast_token() {
         use soundhop_core::web::{WebBroadcastConfig, WebError};
         use std::net::{IpAddr, Ipv4Addr};
 
@@ -1089,19 +1068,46 @@ mod tests {
         let bundle = collect_bug_report(&ctrl, &env);
         ctrl.web_broadcast.stop();
 
+        let serialized = serde_json::to_string(&bundle).unwrap();
+        assert!(!serialized.contains(&secret_token));
+
         let wb = &bundle["status"]["web_broadcast"];
         assert_eq!(wb["active"], true);
         assert_eq!(wb["http_port"], started.http_port);
         assert_eq!(wb["webrtc_udp_port"], started.webrtc_udp_port);
         assert_eq!(wb["token_required"], true);
         assert_eq!(wb["capture_source"], "mock.monitor");
-        assert_eq!(wb["token"], secret_token);
-        let expected_suffix = format!("/#t={secret_token}");
+        assert!(wb.get("token").is_none());
         let localhost_url = wb["localhost_url"].as_str().unwrap();
-        assert!(localhost_url.ends_with(&expected_suffix));
+        assert!(localhost_url.ends_with("/#t=REDACTED"));
         for url in wb["urls"].as_array().unwrap() {
             let s = url.as_str().unwrap();
-            assert!(s.ends_with(&expected_suffix));
+            assert!(s.ends_with("/#t=REDACTED"));
         }
+    }
+
+    #[test]
+    fn test_collect_doctor_report_opens_active_adhoc_web_ports() {
+        let (_dir, ctrl) = make_test_controller(true);
+        ctrl.config.lock().unwrap().sharing.web_enabled = false;
+        let env = MockDoctorEnv {
+            firewall: Mutex::new(mock_fw("ufw", true, "active")),
+            ipc_running: Mutex::new(true),
+            ipc_status: Mutex::new(Some(serde_json::json!({
+                "ok": true,
+                "web_broadcast": {
+                    "active": true,
+                    "http_port": 5717,
+                    "webrtc_udp_port": 5718
+                }
+            }))),
+            ..Default::default()
+        };
+
+        let _outcome = collect_doctor_report(&ctrl, true, &env);
+        let calls = env.open_fw_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].web_tcp, Some(5717));
+        assert_eq!(calls[0].webrtc_udp, Some(5718));
     }
 }

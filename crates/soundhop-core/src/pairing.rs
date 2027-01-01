@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -924,8 +924,11 @@ impl PairingManager {
     fn check_rate_limit(&self, ip: IpAddr) -> PairingResult<()> {
         let now = Instant::now();
         let mut guard = lock_or_recover(&self.rate_limit);
+        guard.retain(|_, ts| {
+            ts.retain(|t| now.duration_since(*t) < self.rate_limit_window);
+            !ts.is_empty()
+        });
         let timestamps = guard.entry(ip).or_default();
-        timestamps.retain(|ts| now.duration_since(*ts) < self.rate_limit_window);
         if timestamps.len() >= 5 {
             return Err(PairingError::RateLimited(format!(
                 "too many pair requests from {ip}"
@@ -1046,14 +1049,39 @@ impl PairingServer {
         let identity = Arc::new(identity);
         let display_name = Arc::new(display_name);
 
+        const MAX_INFLIGHT_PAIR_CONNECTIONS: usize = 16;
+
+        struct InflightGuard(Arc<AtomicUsize>);
+        impl Drop for InflightGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
         let handle = thread::spawn(move || {
             while !stop_clone.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, remote_addr)) => {
+                        if manager.check_rate_limit(remote_addr.ip()).is_err() {
+                            drop(stream);
+                            continue;
+                        }
+                        if in_flight
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                                (cur < MAX_INFLIGHT_PAIR_CONNECTIONS).then_some(cur + 1)
+                            })
+                            .is_err()
+                        {
+                            drop(stream);
+                            continue;
+                        }
+                        let guard = InflightGuard(Arc::clone(&in_flight));
                         let id_clone = Arc::clone(&identity);
                         let name_clone = Arc::clone(&display_name);
                         let mgr_clone = Arc::clone(&manager);
                         thread::spawn(move || {
+                            let _guard = guard;
                             let _ = handle_responder_connection(
                                 stream,
                                 remote_addr,
@@ -1192,15 +1220,6 @@ fn handle_responder_connection(
             ));
         }
     } else {
-        if let Err(err) = manager.check_rate_limit(remote_addr.ip()) {
-            let _ = write_frame(
-                &mut stream,
-                &PairChallengeMsg::Reject {
-                    reason: err.to_string(),
-                },
-            );
-            return Err(err);
-        }
         false
     };
 
@@ -2026,5 +2045,30 @@ mod tests {
         assert_eq!(resp_key, outcome.peer.pairwise_secret);
 
         server.stop();
+    }
+
+    #[test]
+    fn test_rate_limit_caps_and_prunes_empty_buckets() {
+        let trust = Arc::new(TrustStore::new());
+        let mgr = PairingManager::new(trust);
+        let ip1: IpAddr = "192.168.1.10".parse().unwrap();
+        let ip2: IpAddr = "192.168.1.11".parse().unwrap();
+
+        for _ in 0..5 {
+            assert!(mgr.check_rate_limit(ip1).is_ok());
+        }
+        assert!(matches!(
+            mgr.check_rate_limit(ip1),
+            Err(PairingError::RateLimited(_))
+        ));
+
+        // Insert an already-expired empty/stale bucket and verify pruning removes it.
+        {
+            let mut rl = mgr.rate_limit.lock().unwrap();
+            rl.insert(ip2, vec![Instant::now() - Duration::from_secs(120)]);
+        }
+        let ip3: IpAddr = "192.168.1.12".parse().unwrap();
+        assert!(mgr.check_rate_limit(ip3).is_ok());
+        assert!(!mgr.rate_limit.lock().unwrap().contains_key(&ip2));
     }
 }

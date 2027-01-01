@@ -4,7 +4,6 @@
 
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
 
 static NO_COLOR: AtomicBool = AtomicBool::new(false);
 
@@ -145,14 +144,12 @@ pub fn emit_error(msg: &str, json_out: bool) {
     }
 }
 
-pub fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
+pub use soundhop_core::util::lock_or_recover;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn test_lock_or_recover_handles_poisoned_mutex() {

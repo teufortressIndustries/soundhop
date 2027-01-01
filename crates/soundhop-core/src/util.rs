@@ -11,11 +11,11 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net};
 use rand::Rng;
 use thiserror::Error;
 
-use crate::constants::{APP_SLUG, VERSION};
+use crate::constants::{APP_SLUG, DEFAULT_LAN_NETWORKS, VERSION};
 
 // ---------------------------------------------------------------------------
 // Synchronization helpers
@@ -769,8 +769,12 @@ pub fn instance_lock_info_path(name: &str) -> PathBuf {
 }
 
 pub fn read_instance_lock_info(name: &str) -> Option<InstanceLockInfo> {
-    let content = fs::read_to_string(instance_lock_info_path(name))
-        .or_else(|_| fs::read_to_string(instance_lock_path(name)))
+    read_instance_lock_info_at(&instance_lock_path(name), &instance_lock_info_path(name))
+}
+
+pub fn read_instance_lock_info_at(lock_path: &Path, info_path: &Path) -> Option<InstanceLockInfo> {
+    let content = fs::read_to_string(info_path)
+        .or_else(|_| fs::read_to_string(lock_path))
         .ok()?;
     let trimmed = content.trim();
     if trimmed.is_empty() {
@@ -787,10 +791,16 @@ pub fn read_instance_lock_info(name: &str) -> Option<InstanceLockInfo> {
 }
 
 pub fn try_acquire_instance_lock(name: &str) -> Option<InstanceLock> {
-    let dir = runtime_dir();
-    let _ = ensure_dir(&dir);
-    let lock_path = dir.join(format!("{name}.lock"));
-    let info_path = dir.join(format!("{name}.lock.info"));
+    try_acquire_instance_lock_at(instance_lock_path(name), instance_lock_info_path(name))
+}
+
+pub fn try_acquire_instance_lock_at(lock_path: PathBuf, info_path: PathBuf) -> Option<InstanceLock> {
+    if let Some(parent) = lock_path.parent() {
+        let _ = ensure_dir(parent);
+    }
+    if let Some(parent) = info_path.parent() {
+        let _ = ensure_dir(parent);
+    }
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -1339,6 +1349,106 @@ pub fn active_lan_subnets() -> Vec<String> {
         }
     }
     subnets
+}
+
+/// Narrow empty or default broad private-range allowlists to `active_subnets` when
+/// available, while preserving explicit custom CIDR allowlists (plus `127.0.0.1`).
+pub fn effective_allowed_networks_with_active(
+    allowed_networks: &[String],
+    active_subnets: &[String],
+) -> Vec<String> {
+    let is_default_broad = allowed_networks.is_empty()
+        || (allowed_networks.len() == DEFAULT_LAN_NETWORKS.len()
+            && allowed_networks
+                .iter()
+                .zip(DEFAULT_LAN_NETWORKS.iter())
+                .all(|(a, b)| a == b));
+    let mut nets: Vec<String> = if is_default_broad {
+        if !active_subnets.is_empty() {
+            let mut scoped = vec!["127.0.0.1".to_string(), "::1".to_string()];
+            for sub in active_subnets {
+                if !scoped.contains(sub) {
+                    scoped.push(sub.clone());
+                }
+            }
+            scoped
+        } else {
+            DEFAULT_LAN_NETWORKS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        }
+    } else {
+        allowed_networks.to_vec()
+    };
+    if !nets.iter().any(|n| n == "127.0.0.1") {
+        nets.insert(0, "127.0.0.1".to_string());
+    }
+    nets
+}
+
+/// Compute the effective LAN allowlist using this host's active non-virtual subnets.
+pub fn effective_allowed_networks(allowed_networks: &[String]) -> Vec<String> {
+    effective_allowed_networks_with_active(allowed_networks, &active_lan_subnets())
+}
+
+/// Return `true` when `ip` (after unwrapping IPv4-mapped IPv6) is loopback or in `allowed_networks`.
+pub fn is_ip_allowed(ip: &IpAddr, allowed_networks: &[String]) -> bool {
+    let normalized = match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(*v6)),
+        IpAddr::V4(_) => *ip,
+    };
+    if normalized.is_loopback() {
+        return true;
+    }
+    for net_str in allowed_networks {
+        if let Ok(net) = net_str.parse::<IpNet>() {
+            if net.contains(&normalized) {
+                return true;
+            }
+        } else if let Ok(single) = net_str.parse::<IpAddr>() {
+            if single == normalized {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Replace Web Broadcast / bearer token values in URLs or log lines with `REDACTED`.
+pub fn redact_web_tokens_in_text(input: &str) -> String {
+    const MARKERS: &[&str] = &[
+        "#t=", "#token=", "?t=", "&t=", "?token=", "&token=", "Bearer ",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let next = MARKERS
+            .iter()
+            .filter_map(|m| rest.find(m).map(|pos| (pos, *m)))
+            .min_by_key(|(pos, _)| *pos);
+        let Some((pos, marker)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        let end_marker = pos + marker.len();
+        out.push_str(&rest[..end_marker]);
+        let after = &rest[end_marker..];
+        let tok_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            .count();
+        if tok_len > 0 {
+            out.push_str("REDACTED");
+            rest = &after[tok_len..];
+        } else {
+            rest = after;
+        }
+    }
+    out
 }
 
 pub fn broadcast_addresses(include_loopback: bool) -> Vec<String> {
@@ -1903,6 +2013,66 @@ mod tests {
         assert!(
             !Path::new(&format!("/proc/{pid}")).exists(),
             "/proc/{pid} must not survive after parent thread exit and wait"
+        );
+    }
+
+    #[test]
+    fn test_effective_allowed_networks_and_is_ip_allowed() {
+        let defaults: Vec<String> = DEFAULT_LAN_NETWORKS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let active = vec!["192.168.1.0/24".to_string()];
+
+        for broad in [vec![], defaults] {
+            let scoped = effective_allowed_networks_with_active(&broad, &active);
+            assert!(is_ip_allowed(&"127.0.0.1".parse().unwrap(), &scoped));
+            assert!(is_ip_allowed(&"::ffff:127.0.0.1".parse().unwrap(), &scoped));
+            assert!(is_ip_allowed(&"192.168.1.50".parse().unwrap(), &scoped));
+            assert!(is_ip_allowed(
+                &"::ffff:192.168.1.50".parse().unwrap(),
+                &scoped
+            ));
+            assert!(!is_ip_allowed(&"10.0.0.5".parse().unwrap(), &scoped));
+            assert!(!is_ip_allowed(&"172.16.0.5".parse().unwrap(), &scoped));
+            assert!(!is_ip_allowed(&"8.8.8.8".parse().unwrap(), &scoped));
+        }
+
+        let fallback = effective_allowed_networks_with_active(&[], &[]);
+        assert!(is_ip_allowed(&"10.0.0.5".parse().unwrap(), &fallback));
+        assert!(!is_ip_allowed(&"8.8.8.8".parse().unwrap(), &fallback));
+
+        let custom = effective_allowed_networks_with_active(&["10.42.0.0/16".to_string()], &active);
+        assert!(is_ip_allowed(&"127.0.0.1".parse().unwrap(), &custom));
+        assert!(is_ip_allowed(&"10.42.1.9".parse().unwrap(), &custom));
+        assert!(!is_ip_allowed(&"192.168.1.50".parse().unwrap(), &custom));
+    }
+
+    #[test]
+    fn test_redact_web_tokens_in_text() {
+        assert_eq!(
+            redact_web_tokens_in_text("http://192.168.1.5:4717/#t=abc123def"),
+            "http://192.168.1.5:4717/#t=REDACTED"
+        );
+        assert_eq!(
+            redact_web_tokens_in_text("opened http://localhost:4717/#t=ipc-secret-tok&mode=rtc"),
+            "opened http://localhost:4717/#t=REDACTED&mode=rtc"
+        );
+        assert_eq!(
+            redact_web_tokens_in_text("opened http://127.0.0.1:4717/#token=gui-ipc-secret"),
+            "opened http://127.0.0.1:4717/#token=REDACTED"
+        );
+        assert_eq!(
+            redact_web_tokens_in_text("GET /api?t=xyz_987.1 HTTP/1.1"),
+            "GET /api?t=REDACTED HTTP/1.1"
+        );
+        assert_eq!(
+            redact_web_tokens_in_text("Authorization: Bearer secret-tok"),
+            "Authorization: Bearer REDACTED"
+        );
+        assert_eq!(
+            redact_web_tokens_in_text("[daemon] warning line"),
+            "[daemon] warning line"
         );
     }
 }

@@ -51,8 +51,8 @@ impl Peer {
     pub fn display_name(&self) -> String {
         if !self.name.trim().is_empty() {
             self.name.clone()
-        } else if self.id.len() >= 8 {
-            self.id[..8].to_string()
+        } else if self.id.chars().count() >= 8 {
+            self.id.chars().take(8).collect()
         } else {
             self.host.clone()
         }
@@ -1558,5 +1558,29 @@ mod tests {
             found_peers_only.iter().any(|p| p.id == "peer-gst-1"),
             "discover_once_with_psk wrapper should return discovered peers"
         );
+    }
+
+    #[test]
+    fn test_peer_display_name_handles_multibyte_utf8_id() {
+        let base = Peer {
+            id: "🎵🎶🎸🎹🎺🎻🥁🎷extra".to_string(),
+            name: String::new(),
+            host: "192.168.1.50".to_string(),
+            port: 4713,
+            version: "2.8.8".to_string(),
+            protocol: PROTOCOL_VERSION,
+            security: "open".to_string(),
+            platform: "linux".to_string(),
+            last_seen: 0.0,
+            source: "udp".to_string(),
+            rtt_ms: None,
+        };
+        assert_eq!(base.display_name(), "🎵🎶🎸🎹🎺🎻🥁🎷");
+
+        let short = Peer {
+            id: "🎵🎶🎸".to_string(),
+            ..base
+        };
+        assert_eq!(short.display_name(), "192.168.1.50");
     }
 }

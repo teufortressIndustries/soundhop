@@ -5,15 +5,14 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use soundhop_core::constants::{PROTOCOL_VERSION, VERSION};
-use soundhop_core::controller::Controller;
+use soundhop_core::controller::{build_bug_report_bundle, Controller};
 use soundhop_core::discovery::{discover_once_with_meta, Peer};
-use soundhop_core::firewall::{detect_for_config, open_ports_for_config};
+use soundhop_core::firewall::{detect_for_ports, open_ports, FirewallPorts};
 use soundhop_core::ipc::{is_running as ipc_is_running, request as ipc_request};
 use soundhop_core::service::{
     install as install_service, status as service_status, uninstall as uninstall_service,
 };
-use soundhop_core::util::{atomic_write, config_path, local_addresses, log_path, state_path};
+use soundhop_core::util::{atomic_write, local_addresses, log_path};
 
 use crate::{lock_or_recover, read_or_recover, write_or_recover};
 
@@ -145,7 +144,6 @@ impl WorkerState {
     }
 
     pub(super) fn refresh_system(&mut self) {
-        let cfg = lock_or_recover(&self.controller.config).clone();
         let (fw_kind, fw_active, fw_detail, fw_ports_allowed) =
             if self.use_ipc && ipc_is_running(None) {
                 if let Ok(resp) = ipc_request(
@@ -169,11 +167,11 @@ impl WorkerState {
                         resp.get("ports_allowed").and_then(|v| v.as_bool()),
                     )
                 } else {
-                    let fw = detect_for_config(&cfg);
+                    let fw = detect_for_ports(&self.active_firewall_ports());
                     (fw.kind, fw.active, fw.detail, fw.ports_allowed)
                 }
             } else {
-                let fw = detect_for_config(&cfg);
+                let fw = detect_for_ports(&self.active_firewall_ports());
                 (fw.kind, fw.active, fw.detail, fw.ports_allowed)
             };
 
@@ -657,21 +655,61 @@ impl WorkerState {
         self.refresh_fast(true);
     }
 
+    fn active_firewall_ports(&self) -> FirewallPorts {
+        if self.controller.web_broadcast.is_active() {
+            return self.controller.firewall_ports();
+        }
+        let cfg = lock_or_recover(&self.controller.config).clone();
+        let (web_active, snap_web_port, snap_rtc_port) = {
+            let snap = read_or_recover(&self.snapshot);
+            (
+                snap.web_broadcast_active,
+                snap.web_http_port,
+                snap.web_webrtc_port,
+            )
+        };
+        if web_active {
+            let web_port = if snap_web_port > 0 {
+                snap_web_port
+            } else {
+                cfg.sharing.web_port
+            };
+            let rtc_port = if snap_rtc_port > 0 {
+                snap_rtc_port
+            } else {
+                cfg.sharing.webrtc_port
+            };
+            FirewallPorts::from_config_with_web(&cfg, true, web_port, rtc_port)
+        } else {
+            FirewallPorts::from_config(&cfg)
+        }
+    }
+
+    fn open_firewall_for_gui(&self) -> bool {
+        #[cfg(windows)]
+        {
+            open_ports(&self.active_firewall_ports(), false).ok
+        }
+        #[cfg(not(windows))]
+        {
+            if self.use_ipc && ipc_is_running(None) {
+                ipc_request(
+                    "firewall_open",
+                    serde_json::json!({}),
+                    None,
+                    Duration::from_secs(15),
+                )
+                .map(|v| v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false))
+                .unwrap_or(false)
+            } else {
+                open_ports(&self.active_firewall_ports(), false).ok
+            }
+        }
+    }
+
     pub(super) fn handle_open_firewall(&mut self) {
         self.set_busy(Some("Opening firewall ports...".to_string()));
-        let ok = if ipc_is_running(None) {
-            ipc_request(
-                "firewall_open",
-                serde_json::json!({}),
-                None,
-                Duration::from_secs(15),
-            )
-            .map(|v| v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false))
-            .unwrap_or(false)
-        } else {
-            let cfg = lock_or_recover(&self.controller.config).clone();
-            open_ports_for_config(&cfg, false).ok
-        };
+        let ok = self.open_firewall_for_gui();
         self.set_busy(None);
         if ok {
             self.push_toast("Firewall rules updated for SoundHop.", false);
@@ -688,7 +726,6 @@ impl WorkerState {
         write_or_recover(&self.snapshot).diagnostics_running = true;
         self.set_busy(Some("Running diagnostics & fixes...".to_string()));
 
-        let cfg = lock_or_recover(&self.controller.config).clone();
         let backend_ok = self.controller.backend.available();
         let server_name = self.controller.backend.server_label().unwrap_or_default();
         let def_sink = self.controller.backend.default_sink().unwrap_or_default();
@@ -709,26 +746,15 @@ impl WorkerState {
             }
         }
 
-        let mut fw = detect_for_config(&cfg);
+        let mut fw = detect_for_ports(&self.active_firewall_ports());
         if fix && fw.active && fw.ports_allowed != Some(true) {
-            let fw_ok = if self.use_ipc && ipc_is_running(None) {
-                ipc_request(
-                    "firewall_open",
-                    serde_json::json!({}),
-                    None,
-                    Duration::from_secs(15),
-                )
-                .map(|v| v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false))
-                .unwrap_or(false)
-            } else {
-                open_ports_for_config(&cfg, false).ok
-            };
+            let fw_ok = self.open_firewall_for_gui();
             if fw_ok {
                 fixed_actions.push(format!("Opened firewall ports on {}", fw.kind));
             } else {
                 fix_errors.push(format!("Could not open firewall ports on {}", fw.kind));
             }
-            fw = detect_for_config(&cfg);
+            fw = detect_for_ports(&self.active_firewall_ports());
         }
 
         let mut svc = service_status();
@@ -909,7 +935,7 @@ impl WorkerState {
                 self.controller.status(None)
             }
         };
-        let fw = detect_for_config(&cfg);
+        let fw = detect_for_ports(&FirewallPorts::from_config_and_status(&cfg, Some(&st)));
         let svc = service_status();
         let daemon_log = log_path();
         let recent_logs: Vec<String> = fetch_ipc("logs", serde_json::json!({ "lines": 50 }))
@@ -931,39 +957,7 @@ impl WorkerState {
                     .unwrap_or_default()
             });
 
-        let sanitized_config = serde_json::json!({
-            "device_name": cfg.device.name,
-            "sharing_enabled": cfg.sharing.enabled,
-            "sharing_port": cfg.sharing.port,
-            "sharing_security": cfg.sharing.security,
-            "has_psk_hash": !cfg.sharing.psk_hash.is_empty(),
-            "auto_connect": cfg.connection.auto_connect,
-            "disconnect_on_quit": cfg.connection.disconnect_on_quit,
-            "keep_local_output": cfg.connection.keep_local_output,
-            "latency_ms": cfg.connection.latency_ms,
-            "discovery_mdns": cfg.discovery.mdns,
-            "discovery_udp": cfg.discovery.udp,
-            "discovery_port": cfg.discovery.port,
-            "routing_default_mode": cfg.routing.default_mode,
-        });
-
-        let mut bundle = serde_json::json!({
-            "version": VERSION,
-            "protocol": PROTOCOL_VERSION,
-            "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
-            "config_path": config_path().to_string_lossy(),
-            "state_path": state_path().to_string_lossy(),
-            "log_path": daemon_log.to_string_lossy(),
-            "config": sanitized_config,
-            "status": st,
-            "firewall": fw,
-            "service": svc,
-            "recent_logs": recent_logs,
-        });
-        if let Some(err) = status_ipc_error {
-            bundle["status_ipc_error"] = serde_json::Value::String(err);
-        }
+        let bundle = build_bug_report_bundle(&cfg, st, fw, svc, recent_logs, status_ipc_error);
         (bundle, daemon_log)
     }
 
@@ -1063,19 +1057,7 @@ impl WorkerState {
             }
         }
         if open_firewall {
-            let fw_ok = if ipc_is_running(None) {
-                ipc_request(
-                    "firewall_open",
-                    serde_json::json!({}),
-                    None,
-                    Duration::from_secs(15),
-                )
-                .map(|v| v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false))
-                .unwrap_or(false)
-            } else {
-                let cfg = lock_or_recover(&self.controller.config).clone();
-                open_ports_for_config(&cfg, false).ok
-            };
+            let fw_ok = self.open_firewall_for_gui();
             if !fw_ok {
                 failures.push("firewall rules");
             }
@@ -1354,17 +1336,17 @@ mod tests {
                 "psk_hash must be redacted from exported bug report"
             );
             let parsed: serde_json::Value = serde_json::from_str(json_str).unwrap();
-            assert_eq!(parsed["version"], VERSION);
+            assert_eq!(parsed["version"], soundhop_core::constants::VERSION);
             assert_eq!(parsed["config"]["has_psk_hash"], true);
         }
     }
 
     #[test]
-    fn test_export_bug_report_preserves_web_broadcast_token() {
+    fn test_export_bug_report_redacts_web_broadcast_token() {
         use soundhop_core::web::{WebBroadcastConfig, WebError};
         use std::net::{IpAddr, Ipv4Addr};
 
-        let (_dir, mut worker) = make_worker_with_temp_config("wb-unredacted");
+        let (_dir, mut worker) = make_worker_with_temp_config("wb-redacted");
         let started = worker
             .controller
             .web_broadcast
@@ -1390,26 +1372,26 @@ mod tests {
             .bug_report_json
             .as_deref()
             .expect("bug report JSON populated");
+        assert!(!json_str.contains(&secret_token));
         let parsed: serde_json::Value = serde_json::from_str(json_str).unwrap();
-        assert_eq!(parsed["version"], VERSION);
+        assert_eq!(parsed["version"], soundhop_core::constants::VERSION);
         let wb = &parsed["status"]["web_broadcast"];
         assert_eq!(wb["active"], true);
         assert_eq!(wb["http_port"], started.http_port);
         assert_eq!(wb["webrtc_udp_port"], started.webrtc_udp_port);
         assert_eq!(wb["token_required"], true);
         assert_eq!(wb["capture_source"], "mock.monitor");
-        assert_eq!(wb["token"], secret_token);
-        let expected_suffix = format!("/#t={secret_token}");
+        assert!(wb.get("token").is_none());
         let localhost_url = wb["localhost_url"].as_str().unwrap();
-        assert!(localhost_url.ends_with(&expected_suffix));
+        assert!(localhost_url.ends_with("/#t=REDACTED"));
         for url in wb["urls"].as_array().unwrap() {
             let s = url.as_str().unwrap();
-            assert!(s.ends_with(&expected_suffix));
+            assert!(s.ends_with("/#t=REDACTED"));
         }
     }
 
     #[test]
-    fn test_export_bug_report_uses_live_daemon_ipc_and_preserves_web_tokens() {
+    fn test_export_bug_report_uses_live_daemon_ipc_and_redacts_web_tokens() {
         let (_dir, worker) = make_worker_with_temp_config("wb-ipc");
         let (bundle, _) = worker.collect_bug_report_bundle(&|cmd, payload| match cmd {
             "status" => Some(serde_json::json!({
@@ -1443,26 +1425,27 @@ mod tests {
 
         let serialized = serde_json::to_string(&bundle).unwrap();
         assert!(!serialized.contains("super-secret-hash-should-not-leak"));
+        assert!(!serialized.contains("gui-ipc-secret"));
         assert_eq!(bundle["config"]["has_psk_hash"], true);
         assert!(bundle.get("status_ipc_error").is_none());
         assert_eq!(bundle["status"]["v3_active"], true);
         assert_eq!(bundle["status"]["peers"][0]["id"], "peer-gui-1");
         assert_eq!(bundle["status"]["telemetry"]["rx_bytes"], 4242);
-        assert_eq!(bundle["status"]["web_broadcast"]["token"], "gui-ipc-secret");
+        assert!(bundle["status"]["web_broadcast"].get("token").is_none());
         assert_eq!(
             bundle["status"]["web_broadcast"]["localhost_url"],
-            "http://localhost:4717/#t=gui-ipc-secret"
+            "http://localhost:4717/#t=REDACTED"
         );
         assert_eq!(
             bundle["status"]["web_broadcast"]["urls"][0],
-            "http://127.0.0.1:4717/#t=gui-ipc-secret"
+            "http://127.0.0.1:4717/#t=REDACTED"
         );
         assert_eq!(
             bundle["recent_logs"],
             serde_json::json!([
                 "[daemon] memory warning",
                 "android: streaming",
-                "opened http://127.0.0.1:4717/#token=gui-ipc-secret"
+                "opened http://127.0.0.1:4717/#token=REDACTED"
             ])
         );
     }

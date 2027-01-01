@@ -14,10 +14,13 @@ use crate::backend::{
     SinkInputInfo, Source, SourceOutput, SourceTunnelParams, TunnelParams,
 };
 use crate::constants::{
-    DEFAULT_LAN_NETWORKS, SINK_PREFIX, SINK_TIMEOUT_SECS, SOURCE_PREFIX, SOURCE_TIMEOUT_SECS,
+    SINK_PREFIX, SINK_TIMEOUT_SECS, SOURCE_PREFIX, SOURCE_TIMEOUT_SECS, WEB_BROADCAST_SINK_NAME,
 };
 use crate::security::{ensure_pa_cookie_at, soundhop_cookie_path};
-use crate::util::{sanitize_sink_name, tcp_server_arg, CommandResult, ProcessRunner, SystemRunner};
+use crate::util::{
+    effective_allowed_networks, sanitize_sink_name, tcp_server_arg, CommandResult, ProcessRunner,
+    SystemRunner,
+};
 
 fn file_sha256(path: &Path) -> Option<[u8; 32]> {
     let bytes = std::fs::read(path).ok()?;
@@ -151,6 +154,15 @@ impl LinuxAudioBackend {
     }
 
     fn pactl_call(&self, args: &[&str], check: bool) -> Result<CommandResult, BackendError> {
+        self.pactl_call_with_cookie(args, check, None)
+    }
+
+    fn pactl_call_with_cookie(
+        &self,
+        args: &[&str],
+        check: bool,
+        cookie_path: Option<&Path>,
+    ) -> Result<CommandResult, BackendError> {
         let mut full = Vec::with_capacity(args.len() + 1);
         full.push(self.pactl.clone());
         for a in args {
@@ -160,8 +172,7 @@ impl LinuxAudioBackend {
         env_map.insert("LC_ALL".to_string(), "C".to_string());
         env_map.insert("LANG".to_string(), "C".to_string());
         if args.contains(&"-s") {
-            let cookie_file = self.cookie_path();
-            if cookie_file.exists() {
+            if let Some(cookie_file) = cookie_path.filter(|p| p.exists()) {
                 env_map.insert(
                     "PULSE_COOKIE".to_string(),
                     cookie_file.to_string_lossy().into_owned(),
@@ -201,9 +212,10 @@ impl LinuxAudioBackend {
 
     pub fn module_for_sink(&self, sink_name: &str) -> Result<Option<Module>, BackendError> {
         for m in self.modules()? {
-            if (m.name.starts_with("module-tunnel-") || m.name == "module-combine-sink")
-                && m.arg("sink_name").as_deref() == Some(sink_name)
-            {
+            let matches_type = m.name.starts_with("module-tunnel-")
+                || m.name == "module-combine-sink"
+                || (m.name == "module-null-sink" && sink_name.starts_with(SINK_PREFIX));
+            if matches_type && m.arg("sink_name").as_deref() == Some(sink_name) {
                 return Ok(Some(m));
             }
         }
@@ -249,6 +261,7 @@ impl LinuxAudioBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stop_send_mic_to_remote_internal(
         &self,
         host: &str,
@@ -257,6 +270,7 @@ impl LinuxAudioBackend {
         remote_remap_id: Option<u32>,
         local_tunnel_id: Option<u32>,
         local_loopback_id: Option<u32>,
+        cookie_path: Option<&Path>,
     ) {
         if let Some(loopback_id) = local_loopback_id {
             let _ = self.unload_module(loopback_id, true);
@@ -273,22 +287,25 @@ impl LinuxAudioBackend {
                 .remove(&remote_target)
             {
                 if !prev_src.is_empty() {
-                    let _ = self.pactl_call(
+                    let _ = self.pactl_call_with_cookie(
                         &["-s", &remote_target, "set-default-source", &prev_src],
                         false,
+                        cookie_path,
                     );
                 }
             }
             if let Some(remap_id) = remote_remap_id {
-                let _ = self.pactl_call(
+                let _ = self.pactl_call_with_cookie(
                     &["-s", &remote_target, "unload-module", &remap_id.to_string()],
                     false,
+                    cookie_path,
                 );
             }
             if let Some(null_id) = remote_null_id {
-                let _ = self.pactl_call(
+                let _ = self.pactl_call_with_cookie(
                     &["-s", &remote_target, "unload-module", &null_id.to_string()],
                     false,
+                    cookie_path,
                 );
             }
         }
@@ -691,15 +708,21 @@ impl AudioBackend for LinuxAudioBackend {
     fn unload_tunnels(&self, sink_prefix: &str) -> Result<Vec<u32>, BackendError> {
         let mut removed = Vec::new();
         for module in self.modules()? {
-            let is_tunnel_or_combine =
-                module.name.starts_with("module-tunnel-") || module.name == "module-combine-sink";
-            if !is_tunnel_or_combine {
+            let Some(sn) = module.arg("sink_name") else {
+                continue;
+            };
+            if !sn.starts_with(sink_prefix) {
                 continue;
             }
-            if let Some(sn) = module.arg("sink_name") {
-                if sn.starts_with(sink_prefix) && self.unload_module(module.id, true)? {
-                    removed.push(module.id);
-                }
+            let is_tunnel_or_combine =
+                module.name.starts_with("module-tunnel-") || module.name == "module-combine-sink";
+            let is_peer_null_sink = module.name == "module-null-sink"
+                && sn != WEB_BROADCAST_SINK_NAME
+                && !sn.starts_with("soundhop_rem_mic_sink_");
+            if (is_tunnel_or_combine || is_peer_null_sink)
+                && self.unload_module(module.id, true)?
+            {
+                removed.push(module.id);
             }
         }
         Ok(removed)
@@ -1099,8 +1122,7 @@ impl AudioBackend for LinuxAudioBackend {
         if !safe_extra.iter().any(|x| x.starts_with("format=")) {
             args.push("format=s16le".to_string());
         }
-        let cookie_file = self.cookie_path();
-        if cookie_file.exists() {
+        if let Some(cookie_file) = params.cookie_path.as_deref().filter(|p| p.exists()) {
             args.push(format!("cookie={}", cookie_file.display()));
         }
         args.extend(safe_extra);
@@ -1130,6 +1152,7 @@ impl AudioBackend for LinuxAudioBackend {
         port: u16,
         description: &str,
         local_source: &str,
+        cookie_path: Option<&Path>,
     ) -> Result<(Option<u32>, Option<u32>, u32, u32, String), BackendError> {
         let safe_desc = sanitize_sink_name(description, 32).to_lowercase();
         let remote_sink_name = format!("soundhop_rem_mic_sink_{safe_desc}");
@@ -1137,7 +1160,7 @@ impl AudioBackend for LinuxAudioBackend {
         let local_tunnel_name = format!("soundhop_tx_mic_{safe_desc}");
         let remote_target = tcp_server_arg(host, port);
 
-        let res = self.pactl_call(
+        let res = self.pactl_call_with_cookie(
             &[
                 "-s",
                 &remote_target,
@@ -1147,6 +1170,7 @@ impl AudioBackend for LinuxAudioBackend {
                 &format!("sink_properties=device.description=SoundHop-Mic-Sink-{safe_desc}"),
             ],
             true,
+            cookie_path,
         )?;
         let remote_null_id = res
             .stdout
@@ -1155,7 +1179,7 @@ impl AudioBackend for LinuxAudioBackend {
 
         let mut remote_remap_id: Option<u32> = None;
         let mut actual_source = format!("{remote_sink_name}.monitor");
-        if let Ok(remap_res) = self.pactl_call(
+        if let Ok(remap_res) = self.pactl_call_with_cookie(
             &[
                 "-s",
                 &remote_target,
@@ -1165,6 +1189,7 @@ impl AudioBackend for LinuxAudioBackend {
                 &format!("master={remote_sink_name}.monitor"),
             ],
             false,
+            cookie_path,
         ) {
             if remap_res.ok() {
                 if let Some(id) = remap_res
@@ -1186,8 +1211,7 @@ impl AudioBackend for LinuxAudioBackend {
             "channels=2".to_string(),
             "format=s16le".to_string(),
         ];
-        let cookie_file = self.cookie_path();
-        if cookie_file.exists() {
+        if let Some(cookie_file) = cookie_path.filter(|p| p.exists()) {
             tunnel_args.push(format!("cookie={}", cookie_file.display()));
         }
 
@@ -1201,6 +1225,7 @@ impl AudioBackend for LinuxAudioBackend {
                     remote_remap_id,
                     None,
                     None,
+                    cookie_path,
                 );
                 return Err(e);
             }
@@ -1227,13 +1252,16 @@ impl AudioBackend for LinuxAudioBackend {
                     remote_remap_id,
                     Some(local_tunnel_id),
                     None,
+                    cookie_path,
                 );
                 return Err(e);
             }
         };
 
         // Only switch the remote default source after local tunnel & loopback setup succeeds.
-        if let Ok(info_res) = self.pactl_call(&["-s", &remote_target, "info"], false) {
+        if let Ok(info_res) =
+            self.pactl_call_with_cookie(&["-s", &remote_target, "info"], false, cookie_path)
+        {
             if info_res.ok() {
                 if let Some(prev_src) = info_res.stdout.lines().find_map(|line| {
                     let (k, v) = line.split_once(": ")?;
@@ -1248,9 +1276,10 @@ impl AudioBackend for LinuxAudioBackend {
                 }
             }
         }
-        let _ = self.pactl_call(
+        let _ = self.pactl_call_with_cookie(
             &["-s", &remote_target, "set-default-source", &actual_source],
             false,
+            cookie_path,
         );
 
         Ok((
@@ -1270,6 +1299,7 @@ impl AudioBackend for LinuxAudioBackend {
         remote_remap_id: Option<u32>,
         local_tunnel_id: u32,
         local_loopback_id: u32,
+        cookie_path: Option<&Path>,
     ) {
         self.stop_send_mic_to_remote_internal(
             host,
@@ -1278,6 +1308,7 @@ impl AudioBackend for LinuxAudioBackend {
             remote_remap_id,
             Some(local_tunnel_id),
             Some(local_loopback_id),
+            cookie_path,
         );
     }
 
@@ -1401,34 +1432,6 @@ impl AudioBackend for LinuxAudioBackend {
             );
         }
     }
-}
-
-fn effective_allowed_networks(allowed_networks: &[String]) -> Vec<String> {
-    let is_default_broad = allowed_networks.len() == DEFAULT_LAN_NETWORKS.len()
-        && allowed_networks
-            .iter()
-            .zip(DEFAULT_LAN_NETWORKS.iter())
-            .all(|(a, b)| a == b);
-    let mut nets: Vec<String> = if is_default_broad {
-        let active = crate::util::active_lan_subnets();
-        if !active.is_empty() {
-            let mut scoped = vec!["127.0.0.1".to_string(), "::1".to_string()];
-            for sub in active {
-                if !scoped.contains(&sub) {
-                    scoped.push(sub);
-                }
-            }
-            scoped
-        } else {
-            allowed_networks.to_vec()
-        }
-    } else {
-        allowed_networks.to_vec()
-    };
-    if !nets.iter().any(|n| n == "127.0.0.1") {
-        nets.insert(0, "127.0.0.1".to_string());
-    }
-    nets
 }
 
 fn build_listener_args(
@@ -1712,7 +1715,7 @@ mod tests {
         unloaded.lock().unwrap().clear();
         calls_log.lock().unwrap().clear();
         let (r_null, r_remap, l_tun, l_loop, _) = backend
-            .send_mic_to_remote("192.168.1.50", 4713, "Desk", "@DEFAULT_SOURCE@")
+            .send_mic_to_remote("192.168.1.50", 4713, "Desk", "@DEFAULT_SOURCE@", None)
             .unwrap();
         assert_eq!(r_null, Some(0));
         assert_eq!(r_remap, Some(0));
@@ -1733,7 +1736,15 @@ mod tests {
             assert!(set_def_pos > loopback_pos);
         }
 
-        backend.stop_send_mic_to_remote("192.168.1.50", 4713, r_null, r_remap, l_tun, l_loop);
+        backend.stop_send_mic_to_remote(
+            "192.168.1.50",
+            4713,
+            r_null,
+            r_remap,
+            l_tun,
+            l_loop,
+            None,
+        );
         let calls = unloaded.lock().unwrap();
         assert_eq!(
             calls
@@ -1863,7 +1874,7 @@ mod tests {
 
         let backend = LinuxAudioBackend::with_runner(runner);
         let err = backend
-            .send_mic_to_remote("192.168.1.50", 4713, "Desk", "@DEFAULT_SOURCE@")
+            .send_mic_to_remote("192.168.1.50", 4713, "Desk", "@DEFAULT_SOURCE@", None)
             .unwrap_err();
         assert!(err.to_string().contains("loopback failed"));
         let log = calls.lock().unwrap();
@@ -2072,13 +2083,24 @@ mod tests {
         }));
 
         let backend = LinuxAudioBackend::with_runner_and_cookie_path(runner, cookie_file.clone());
+        // Without explicit cookie_path, PULSE_COOKIE must NOT be attached.
         backend
             .pactl_call(&["-s", "192.168.1.50:4713", "info"], true)
             .unwrap();
+        backend
+            .pactl_call_with_cookie(&["-s", "192.168.1.50:4713", "info"], true, Some(&cookie_file))
+            .unwrap();
 
         let envs = recorded_envs.lock().unwrap();
-        assert_eq!(envs.len(), 1);
-        let env_map = envs[0].as_ref().expect("env map should be passed");
+        assert_eq!(envs.len(), 2);
+        assert!(
+            envs[0]
+                .as_ref()
+                .and_then(|m| m.get("PULSE_COOKIE"))
+                .is_none(),
+            "PULSE_COOKIE must not leak when cookie_path is None"
+        );
+        let env_map = envs[1].as_ref().expect("env map should be passed");
         assert_eq!(
             env_map.get("PULSE_COOKIE").map(String::as_str),
             Some(cookie_file.to_string_lossy().as_ref())
@@ -2125,7 +2147,13 @@ mod tests {
 
         let backend = LinuxAudioBackend::with_runner_and_cookie_path(runner, cookie_file.clone());
         backend
-            .send_mic_to_remote("192.168.1.50", 4713, "PeerA", "alsa_input.local_mic")
+            .send_mic_to_remote(
+                "192.168.1.50",
+                4713,
+                "PeerA",
+                "alsa_input.local_mic",
+                Some(&cookie_file),
+            )
             .unwrap();
 
         let calls = recorded.lock().unwrap();
@@ -2242,5 +2270,47 @@ mod tests {
         assert_eq!(backend.list_cache_ttl(), LIST_CACHE_TTL);
         backend.info(false).unwrap();
         assert_eq!(info_calls.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn test_unload_tunnels_sweeps_peer_null_sinks_only() {
+        let unloaded = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let unloaded_c = Arc::clone(&unloaded);
+        let runner = Arc::new(MockRunner::new(move |args, _| {
+            let joined = args.join(" ");
+            if args.get(1).map(|s| s.as_str()) == Some("unload-module") {
+                if let Some(id) = args.get(2).and_then(|s| s.parse::<u32>().ok()) {
+                    unloaded_c.lock().unwrap().push(id);
+                }
+                return Ok(CommandResult {
+                    args: args.to_vec(),
+                    returncode: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            let stdout = if joined.contains("list short modules") {
+                "10\tmodule-null-sink\tsink_name=soundhop_pbjj_b84fd5\n\
+                 11\tmodule-tunnel-sink\tsink_name=soundhop_office_111111\n\
+                 12\tmodule-combine-sink\tsink_name=soundhop_multiroom\n\
+                 13\tmodule-null-sink\tsink_name=soundhop_web_broadcast\n\
+                 14\tmodule-null-sink\tsink_name=soundhop_rem_mic_sink_desk\n\
+                 15\tmodule-null-sink\tsink_name=other_app_sink\n"
+                    .to_string()
+            } else {
+                String::new()
+            };
+            Ok(CommandResult {
+                args: args.to_vec(),
+                returncode: 0,
+                stdout,
+                stderr: String::new(),
+            })
+        }));
+
+        let backend = LinuxAudioBackend::with_runner(runner);
+        let removed = backend.unload_tunnels("soundhop_").unwrap();
+        assert_eq!(removed, vec![10, 11, 12]);
+        assert_eq!(*unloaded.lock().unwrap(), vec![10, 11, 12]);
     }
 }
