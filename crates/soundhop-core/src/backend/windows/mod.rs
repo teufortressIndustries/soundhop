@@ -882,7 +882,14 @@ impl AudioBackend for WindowsAudioBackend {
         self.muted.store(mute, Ordering::SeqCst);
     }
 
-    fn remote_set_volume(&self, host: &str, port: u16, volume_percent: u32, mute: Option<bool>) {
+    fn remote_set_volume(
+        &self,
+        host: &str,
+        port: u16,
+        volume_percent: u32,
+        mute: Option<bool>,
+        cookie_path: Option<&Path>,
+    ) {
         if host.trim().is_empty() || port == 0 {
             self.set_sink_volume("", volume_percent);
             if let Some(m) = mute {
@@ -890,7 +897,7 @@ impl AudioBackend for WindowsAudioBackend {
             }
             return;
         }
-        let _ = send_remote_pa_volume(host, port, volume_percent, mute);
+        let _ = send_remote_pa_volume(host, port, volume_percent, mute, cookie_path);
     }
 }
 
@@ -899,6 +906,7 @@ fn send_remote_pa_volume(
     port: u16,
     volume_percent: u32,
     mute: Option<bool>,
+    cookie_path: Option<&Path>,
 ) -> std::io::Result<()> {
     let addr = (host, port)
         .to_socket_addrs()?
@@ -911,7 +919,9 @@ fn send_remote_pa_volume(
     let _ = stream.set_write_timeout(Some(Duration::from_millis(1_500)));
 
     // 1. AUTH
-    let cookie = load_cookie_bytes().unwrap_or([0u8; 256]);
+    let cookie = cookie_path
+        .and_then(load_cookie_bytes_from)
+        .unwrap_or([0u8; 256]);
     stream.write_all(&make_command_auth(0, PA_PROTOCOL_VERSION, &cookie))?;
     let auth_reply = read_packet(&mut stream)?;
     let mut r = TagStructReader::new(&auth_reply.data);
@@ -1729,7 +1739,7 @@ mod tests {
         assert!(!receiver.get_sink_mute(""));
 
         let sender = WindowsAudioBackend::new();
-        sender.remote_set_volume("127.0.0.1", listener.port, 65, Some(true));
+        sender.remote_set_volume("127.0.0.1", listener.port, 65, Some(true), None);
 
         assert_eq!(receiver.get_sink_volume(""), 65);
         assert!(receiver.get_sink_mute(""));

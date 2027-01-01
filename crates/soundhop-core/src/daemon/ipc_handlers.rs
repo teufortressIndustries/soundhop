@@ -43,7 +43,7 @@ impl Daemon {
                             "v3_active": self.controller.is_v3_active(),
                             "legacy_pa_disabled": self.controller.is_legacy_pa_disabled(),
                             "trusted_peers_count": self.controller.trusted_peers().len(),
-                            "warnings": *lock_or_recover(&self.warnings),
+                            "warnings": self.all_warnings(),
                             "runtime_dir": runtime_dir().to_string_lossy(),
                         }),
                     );

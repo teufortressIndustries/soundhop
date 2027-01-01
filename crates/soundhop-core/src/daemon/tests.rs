@@ -86,11 +86,7 @@ fn test_ipc_logs_discover_and_connect_share_options() {
     daemon.controller.set_save_enabled(false);
 
     // "logs" returns {"ok": true, "lines": [...]} including daemon warnings.
-    daemon
-        .warnings
-        .lock()
-        .unwrap()
-        .push("test warning line".to_string());
+    daemon.set_warnings("test", vec!["test warning line".to_string()]);
     let logs_resp = daemon.handle_ipc(serde_json::json!({ "cmd": "logs", "lines": 50 }));
     assert_eq!(logs_resp["ok"], true);
     let lines = logs_resp["lines"].as_array().unwrap();
@@ -918,4 +914,34 @@ fn test_probe_connected_peers_checks_all_multiroom_peers() {
 
     st.multiroom_peers.pop();
     assert!(daemon.probe_connected_peers(&st));
+}
+
+#[test]
+fn test_daemon_warnings_replace_and_clear_per_subsystem() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::new_for_test(
+        Some(dir.path().join("config.toml")),
+        Some(dir.path().join("state.json")),
+        false,
+        None,
+    );
+    assert!(daemon.all_warnings().is_empty());
+
+    daemon.set_warnings("listener", vec!["port busy".to_string()]);
+    daemon.set_warnings("pairing", vec!["key error".to_string()]);
+    assert_eq!(
+        daemon.all_warnings(),
+        vec!["port busy".to_string(), "key error".to_string()]
+    );
+
+    // Repeating an error for the same subsystem replaces rather than duplicates it.
+    daemon.set_warnings("listener", vec!["still busy".to_string()]);
+    assert_eq!(
+        daemon.all_warnings(),
+        vec!["still busy".to_string(), "key error".to_string()]
+    );
+
+    // Clearing a subsystem removes only its warning.
+    daemon.set_warnings("listener", Vec::new());
+    assert_eq!(daemon.all_warnings(), vec!["key error".to_string()]);
 }

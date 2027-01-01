@@ -1,7 +1,7 @@
 //! Peer discovery: zero-dependency UDP broadcast (v2 protocol with RTT & optional HMAC)
 //! plus pure-Rust mDNS (`mdns-sd` on `_soundhop._tcp.local.`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -458,6 +458,46 @@ pub fn make_beacon_v3(
     serde_json::to_vec(&pkt).unwrap_or_default()
 }
 
+const MAX_PENDING_PROBES: usize = 8;
+
+fn rtt_ms_from_instant(sent_at: Instant) -> Option<f64> {
+    let diff_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
+    if diff_ms < 5000.0 {
+        Some((diff_ms * 100.0).round() / 100.0)
+    } else {
+        None
+    }
+}
+
+fn record_pending_probe(pending: &Mutex<VecDeque<(u64, Instant)>>, ts_us: u64, sent_at: Instant) {
+    if ts_us == 0 {
+        return;
+    }
+    let mut guard = lock_or_recover(pending);
+    guard.push_back((ts_us, sent_at));
+    while guard.len() > MAX_PENDING_PROBES {
+        guard.pop_front();
+    }
+}
+
+fn measure_probe_rtt_ms(
+    pending: &Mutex<VecDeque<(u64, Instant)>>,
+    echoed_ts_us: u64,
+) -> Option<f64> {
+    if echoed_ts_us == 0 {
+        return None;
+    }
+    let sent_at = lock_or_recover(pending)
+        .iter()
+        .find(|(ts, _)| *ts == echoed_ts_us)
+        .map(|(_, at)| *at)?;
+    rtt_ms_from_instant(sent_at)
+}
+
+fn now_ts_us() -> u64 {
+    (now_secs() * 1_000_000.0) as u64
+}
+
 pub fn parse_beacon(
     data: &[u8],
     host: &str,
@@ -498,18 +538,6 @@ pub fn parse_beacon(
     } else {
         pkt.name.chars().take(100).collect()
     };
-    let now_us = (now_secs() * 1_000_000.0) as u64;
-    let rtt_ms = if pkt.ts_us > 0 && now_us >= pkt.ts_us {
-        let diff_ms = (now_us - pkt.ts_us) as f64 / 1000.0;
-        if diff_ms < 5000.0 {
-            Some((diff_ms * 100.0).round() / 100.0)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
     let peer = Peer {
         id: raw_id,
         name,
@@ -521,7 +549,7 @@ pub fn parse_beacon(
         platform: pkt.platform.clone(),
         last_seen: now_secs(),
         source: source.to_string(),
-        rtt_ms,
+        rtt_ms: None,
     };
     (Some(pkt), Some(peer))
 }
@@ -735,6 +763,7 @@ pub struct DiscoveryManager {
     pub store: Arc<PeerStore>,
     advertising: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    pending_probes: Arc<Mutex<VecDeque<(u64, Instant)>>>,
     udp_socket: Mutex<Option<UdpSocket>>,
     udp_thread: Mutex<Option<JoinHandle<()>>>,
     mdns_daemon: Mutex<Option<ServiceDaemon>>,
@@ -769,6 +798,7 @@ impl DiscoveryManager {
             store: Arc::new(PeerStore::new(PEER_TIMEOUT_SECS)),
             advertising: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            pending_probes: Arc::new(Mutex::new(VecDeque::new())),
             udp_socket: Mutex::new(None),
             udp_thread: Mutex::new(None),
             mdns_daemon: Mutex::new(None),
@@ -822,6 +852,7 @@ impl DiscoveryManager {
                     *lock_or_recover(&self.udp_socket) = sock_clone;
                     let stop = Arc::clone(&self.stop_flag);
                     let adv = Arc::clone(&self.advertising);
+                    let pending_probes = Arc::clone(&self.pending_probes);
                     let store = Arc::clone(&self.store);
                     let dev_id = self.device_id.clone();
                     let dev_name = self.name.clone();
@@ -836,6 +867,8 @@ impl DiscoveryManager {
                         let mut next_beacon = Instant::now();
                         let mut buf = [0u8; 4096];
                         // Send initial probe
+                        let probe_ts = now_ts_us();
+                        record_pending_probe(&pending_probes, probe_ts, Instant::now());
                         let probe = make_beacon_v3(
                             &dev_id,
                             &dev_name,
@@ -843,7 +876,7 @@ impl DiscoveryManager {
                             &sec,
                             "probe",
                             psk.as_deref(),
-                            None,
+                            Some(probe_ts),
                             local_port,
                             &v3_meta,
                         );
@@ -876,6 +909,8 @@ impl DiscoveryManager {
                                 }
                                 // Also send periodic probe so peers & RTT stay fresh even if
                                 // another local process shares port 47777 or we are on an ephemeral port
+                                let probe_ts = now_ts_us();
+                                record_pending_probe(&pending_probes, probe_ts, Instant::now());
                                 let probe_pkt = make_beacon_v3(
                                     &dev_id,
                                     &dev_name,
@@ -883,7 +918,7 @@ impl DiscoveryManager {
                                     &sec,
                                     "probe",
                                     psk.as_deref(),
-                                    None,
+                                    Some(probe_ts),
                                     local_port,
                                     &v3_meta,
                                 );
@@ -923,8 +958,10 @@ impl DiscoveryManager {
                                             .unwrap_or(sender);
                                         let _ = sock.send_to(&reply, reply_target);
                                     }
-                                    if let Some(peer) = peer_opt {
+                                    if let Some(mut peer) = peer_opt {
                                         if peer.id != dev_id {
+                                            peer.rtt_ms =
+                                                measure_probe_rtt_ms(&pending_probes, pkt.ts_us);
                                             let meta = BeaconV3Meta {
                                                 v3_port: pkt.v3_port,
                                                 pair_port: pkt.pair_port,
@@ -1023,6 +1060,8 @@ impl DiscoveryManager {
     pub fn probe(&self) {
         if let Some(sock) = lock_or_recover(&self.udp_socket).as_ref() {
             let local_port = sock.local_addr().map(|a| a.port()).ok();
+            let probe_ts = now_ts_us();
+            record_pending_probe(&self.pending_probes, probe_ts, Instant::now());
             let probe = make_beacon_v3(
                 &self.device_id,
                 &self.name,
@@ -1030,7 +1069,7 @@ impl DiscoveryManager {
                 &self.security,
                 "probe",
                 self.psk_key.as_deref(),
-                None,
+                Some(probe_ts),
                 local_port,
                 &self.v3_meta,
             );
@@ -1103,6 +1142,8 @@ pub fn discover_once_with_meta(
     } else {
         "trusted-lan"
     };
+    let probe_ts = now_ts_us();
+    let probe_sent_at = Instant::now();
     let probe = make_beacon_with_reply_port(
         own_id,
         &hostname_name(),
@@ -1110,7 +1151,7 @@ pub fn discover_once_with_meta(
         security,
         "probe",
         psk_clean,
-        None,
+        Some(probe_ts),
         local_port,
     );
     for target in broadcast_addresses(true) {
@@ -1124,8 +1165,11 @@ pub fn discover_once_with_meta(
         if let Ok((len, sender)) = sock.recv_from(&mut buf) {
             let host = sender.ip().to_string();
             let (pkt_opt, peer_opt) = parse_beacon(&buf[..len], &host, "udp", psk_clean);
-            if let (Some(pkt), Some(peer)) = (pkt_opt, peer_opt) {
+            if let (Some(pkt), Some(mut peer)) = (pkt_opt, peer_opt) {
                 if peer.id != own_id {
+                    if pkt.ts_us == probe_ts {
+                        peer.rtt_ms = rtt_ms_from_instant(probe_sent_at);
+                    }
                     let meta = BeaconV3Meta::from_packet(&pkt);
                     store.update_v3_meta(&peer.id, meta);
                     store.update(peer);
@@ -1166,7 +1210,15 @@ mod tests {
         assert_eq!(peer.name, "Studio Rig");
         assert_eq!(peer.port, 4713);
         assert_eq!(peer.security, "psk");
-        assert!(peer.rtt_ms.is_some());
+        // Unsolicited offers carry the sender's wall clock, not our probe echo.
+        assert!(peer.rtt_ms.is_none());
+
+        // Matching probe timestamp computes RTT from our local monotonic clock.
+        let pending = Mutex::new(VecDeque::new());
+        record_pending_probe(&pending, 123_456, Instant::now());
+        assert!(measure_probe_rtt_ms(&pending, 123_456).is_some());
+        assert!(measure_probe_rtt_ms(&pending, 999_999).is_none());
+        assert!(measure_probe_rtt_ms(&pending, 0).is_none());
 
         // Wrong key should reject
         let (_, bad_peer) = parse_beacon(&raw, "192.168.1.42", "udp", Some("wrong_key"));
@@ -1537,6 +1589,10 @@ mod tests {
             .find(|(p, _)| p.id == "peer-gst-1")
             .expect("expected peer-gst-1 in discover_once_with_meta result");
         assert_eq!(v3_entry.0.name, "Studio GST");
+        assert!(
+            v3_entry.0.rtt_ms.is_some(),
+            "probe reply echoing our timestamp should record RTT"
+        );
         let meta = v3_entry
             .1
             .as_ref()

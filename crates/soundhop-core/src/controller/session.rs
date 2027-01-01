@@ -821,10 +821,14 @@ impl Controller {
         Ok(self.connection_dict())
     }
 
-    pub(crate) fn tunnel_cookie_path(&self, peer: &Peer, cfg: &Config) -> Option<PathBuf> {
-        let peer_requires_auth =
-            matches!(peer.security.as_str(), "psk" | "paired" | "pin" | "cookie");
-        let manual_with_local_auth = peer.source == "manual"
+    pub(crate) fn cookie_path_for_security(
+        &self,
+        peer_security: &str,
+        is_manual: bool,
+        cfg: &Config,
+    ) -> Option<PathBuf> {
+        let peer_requires_auth = matches!(peer_security, "psk" | "paired" | "pin" | "cookie");
+        let manual_with_local_auth = is_manual
             && matches!(
                 cfg.sharing.security.as_str(),
                 "psk" | "paired" | "pin" | "cookie"
@@ -834,11 +838,15 @@ impl Controller {
         }
         let has_pairing = !cfg.sharing.psk_hash.trim().is_empty()
             && !lock_or_recover(&self.state).paired_peers.is_empty();
-        if has_pairing || peer.security == "cookie" {
+        if has_pairing || peer_security == "cookie" {
             Some(soundhop_cookie_path())
         } else {
             None
         }
+    }
+
+    pub(crate) fn tunnel_cookie_path(&self, peer: &Peer, cfg: &Config) -> Option<PathBuf> {
+        self.cookie_path_for_security(&peer.security, peer.source == "manual", cfg)
     }
 
     fn validate_peer(&self, peer: &Peer, cfg: &Config) -> Result<(), ControllerError> {

@@ -247,7 +247,14 @@ pub trait AudioBackend: Send + Sync {
     fn set_sink_volume(&self, sink_name: &str, volume_percent: u32);
     fn get_sink_mute(&self, sink_name: &str) -> bool;
     fn set_sink_mute(&self, sink_name: &str, mute: bool);
-    fn remote_set_volume(&self, host: &str, port: u16, volume_percent: u32, mute: Option<bool>);
+    fn remote_set_volume(
+        &self,
+        host: &str,
+        port: u16,
+        volume_percent: u32,
+        mute: Option<bool>,
+        cookie_path: Option<&Path>,
+    );
 }
 
 pub fn listener_security_from_args(args: &str) -> String {

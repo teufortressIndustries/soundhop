@@ -27,6 +27,18 @@ impl Controller {
         (vol, st.last_synced_mute)
     }
 
+    fn cookie_path_for_peer_id(&self, peer_id: &str) -> Option<std::path::PathBuf> {
+        let cfg = lock_or_recover(&self.config).clone();
+        let peer_security = lock_or_recover(&self.state)
+            .known_peers
+            .get(peer_id)
+            .map(|p| p.security.clone());
+        match peer_security {
+            Some(sec) => self.cookie_path_for_security(&sec, false, &cfg),
+            None => self.cookie_path_for_security("", true, &cfg),
+        }
+    }
+
     fn broadcast_remote_volume(&self, st: &State, vol: u32, mute: bool) {
         let sht3_peer_ids: HashSet<String> = {
             let guard = lock_or_recover(&self.sht3_outbounds);
@@ -41,13 +53,25 @@ impl Controller {
         if !st.multiroom_peers.is_empty() {
             for sess in &st.multiroom_peers {
                 if !sht3_peer_ids.contains(&sess.peer_id) {
-                    self.backend
-                        .remote_set_volume(&sess.host, sess.port, vol, Some(mute));
+                    let cookie = self.cookie_path_for_peer_id(&sess.peer_id);
+                    self.backend.remote_set_volume(
+                        &sess.host,
+                        sess.port,
+                        vol,
+                        Some(mute),
+                        cookie.as_deref(),
+                    );
                 }
             }
         } else if !sht3_peer_ids.contains(&st.connected_peer) {
-            self.backend
-                .remote_set_volume(&st.connected_host, st.connected_port, vol, Some(mute));
+            let cookie = self.cookie_path_for_peer_id(&st.connected_peer);
+            self.backend.remote_set_volume(
+                &st.connected_host,
+                st.connected_port,
+                vol,
+                Some(mute),
+                cookie.as_deref(),
+            );
         }
     }
     pub(super) fn status_volume_json(

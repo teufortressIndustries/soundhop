@@ -1409,10 +1409,17 @@ impl AudioBackend for LinuxAudioBackend {
         self.invalidate();
     }
 
-    fn remote_set_volume(&self, host: &str, port: u16, volume_percent: u32, mute: Option<bool>) {
+    fn remote_set_volume(
+        &self,
+        host: &str,
+        port: u16,
+        volume_percent: u32,
+        mute: Option<bool>,
+        cookie_path: Option<&Path>,
+    ) {
         let server_target = tcp_server_arg(host, port);
         let vol = volume_percent.min(150);
-        let _ = self.pactl_call(
+        let _ = self.pactl_call_with_cookie(
             &[
                 "-s",
                 &server_target,
@@ -1421,12 +1428,14 @@ impl AudioBackend for LinuxAudioBackend {
                 &format!("{vol}%"),
             ],
             false,
+            cookie_path,
         );
         if let Some(m) = mute {
             let val = if m { "1" } else { "0" };
-            let _ = self.pactl_call(
+            let _ = self.pactl_call_with_cookie(
                 &["-s", &server_target, "set-sink-mute", "@DEFAULT_SINK@", val],
                 false,
+                cookie_path,
             );
         }
     }
@@ -2306,5 +2315,36 @@ mod tests {
         let removed = backend.unload_tunnels("soundhop_").unwrap();
         assert_eq!(removed, vec![10, 11, 12]);
         assert_eq!(*unloaded.lock().unwrap(), vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn test_remote_set_volume_passes_pulse_cookie_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let cookie_file = dir.path().join("pulse-cookie");
+        std::fs::write(&cookie_file, vec![0xABu8; 256]).unwrap();
+
+        let captured_envs = Arc::new(Mutex::new(Vec::<(Vec<String>, Option<String>)>::new()));
+        let captured_c = Arc::clone(&captured_envs);
+        let runner = Arc::new(MockRunner::new(move |args, env| {
+            let cookie_val = env.and_then(|m| m.get("PULSE_COOKIE").cloned());
+            captured_c.lock().unwrap().push((args.to_vec(), cookie_val));
+            Ok(CommandResult {
+                args: args.to_vec(),
+                returncode: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }));
+
+        let backend = LinuxAudioBackend::with_runner(runner);
+        backend.remote_set_volume("192.168.1.50", 4713, 80, Some(true), Some(&cookie_file));
+
+        let calls = captured_envs.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let expected = cookie_file.to_string_lossy().into_owned();
+        assert_eq!(calls[0].1.as_deref(), Some(expected.as_str()));
+        assert_eq!(calls[1].1.as_deref(), Some(expected.as_str()));
+        assert!(calls[0].0.iter().any(|a| a == "set-sink-volume"));
+        assert!(calls[1].0.iter().any(|a| a == "set-sink-mute"));
     }
 }

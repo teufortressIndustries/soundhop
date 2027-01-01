@@ -45,7 +45,7 @@ pub struct Daemon {
     pub(super) advertising: Arc<AtomicBool>,
     pub(super) android_manually_stopped: AtomicBool,
     pub(super) android_last_session: Mutex<Option<AndroidReconnectTarget>>,
-    pub(super) warnings: Arc<Mutex<Vec<String>>>,
+    pub(super) warnings: Arc<Mutex<BTreeMap<&'static str, Vec<String>>>>,
     supervisor_thread: Mutex<Option<JoinHandle<()>>>,
     audio_monitor_thread: Mutex<Option<JoinHandle<()>>>,
     pub(super) audio_monitor_child: Arc<Mutex<Option<std::process::Child>>>,
@@ -116,7 +116,7 @@ impl Daemon {
             advertising: Arc::new(AtomicBool::new(false)),
             android_manually_stopped: AtomicBool::new(false),
             android_last_session: Mutex::new(None),
-            warnings: Arc::new(Mutex::new(Vec::new())),
+            warnings: Arc::new(Mutex::new(BTreeMap::new())),
             supervisor_thread: Mutex::new(None),
             audio_monitor_thread: Mutex::new(None),
             audio_monitor_child: Arc::new(Mutex::new(None)),
@@ -346,18 +346,38 @@ impl Daemon {
         crate::util::append_log_line("INFO", "SoundHop daemon stopped");
     }
 
+    pub(super) fn set_warnings(&self, subsystem: &'static str, msgs: Vec<String>) {
+        let mut guard = lock_or_recover(&self.warnings);
+        if msgs.is_empty() {
+            guard.remove(subsystem);
+        } else {
+            guard.insert(subsystem, msgs);
+        }
+    }
+
+    pub(super) fn all_warnings(&self) -> Vec<String> {
+        lock_or_recover(&self.warnings)
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect()
+    }
+
     fn setup_sharing(&self) {
         self.advertising.store(false, Ordering::SeqCst);
         let cfg = lock_or_recover(&self.controller.config).sharing.clone();
         if !cfg.enabled {
             let _ = self.controller.stop_listener(Some(false));
+            self.set_warnings("listener", Vec::new());
         } else {
             match self.controller.start_listener(Some(false)) {
-                Ok(_) => self.advertising.store(true, Ordering::SeqCst),
+                Ok(_) => {
+                    self.advertising.store(true, Ordering::SeqCst);
+                    self.set_warnings("listener", Vec::new());
+                }
                 Err(e) => {
                     let msg = format!("Could not start the audio listener: {e}");
                     crate::util::append_log_line("WARN", &msg);
-                    lock_or_recover(&self.warnings).push(msg);
+                    self.set_warnings("listener", vec![msg]);
                 }
             }
         }
@@ -368,6 +388,7 @@ impl Daemon {
         if cfg.web_enabled && !self.controller.web_broadcast.is_active() {
             match self.controller.start_web_broadcast(None, None, None) {
                 Ok(st) => {
+                    self.set_warnings("web", Vec::new());
                     if cfg.web_adb_reverse {
                         let _ =
                             self.controller
@@ -377,9 +398,11 @@ impl Daemon {
                 Err(e) => {
                     let msg = format!("Could not start Web Broadcast: {e}");
                     crate::util::append_log_line("WARN", &msg);
-                    lock_or_recover(&self.warnings).push(msg);
+                    self.set_warnings("web", vec![msg]);
                 }
             }
+        } else if !cfg.web_enabled {
+            self.set_warnings("web", Vec::new());
         }
     }
 
@@ -433,6 +456,7 @@ impl Daemon {
         };
         match restarted {
             Ok(st) => {
+                self.set_warnings("web", Vec::new());
                 for serial in prev_serials {
                     let _ = self.controller.web_adb_reverse(
                         Some(&serial),
@@ -445,7 +469,7 @@ impl Daemon {
             Err(e) => {
                 let msg = format!("Could not rebind Web Broadcast after config change: {e}");
                 crate::util::append_log_line("WARN", &msg);
-                lock_or_recover(&self.warnings).push(msg);
+                self.set_warnings("web", vec![msg]);
             }
         }
     }
@@ -460,7 +484,7 @@ impl Daemon {
             Err(e) => {
                 let msg = format!("Could not load device identity for Pairing v2: {e}");
                 crate::util::append_log_line("WARN", &msg);
-                lock_or_recover(&self.warnings).push(msg);
+                self.set_warnings("pairing", vec![msg]);
                 return;
             }
         };
@@ -479,6 +503,7 @@ impl Daemon {
             manager,
         ) {
             Ok(srv) => {
+                self.set_warnings("pairing", Vec::new());
                 *lock_or_recover(&self.pairing_server) = Some(srv);
             }
             Err(e) => {
@@ -487,7 +512,7 @@ impl Daemon {
                     cfg.sharing.pair_port
                 );
                 crate::util::append_log_line("WARN", &msg);
-                lock_or_recover(&self.warnings).push(msg);
+                self.set_warnings("pairing", vec![msg]);
             }
         }
     }
@@ -539,7 +564,7 @@ impl Daemon {
         for w in &warnings {
             crate::util::append_log_line("WARN", &format!("Discovery: {w}"));
         }
-        lock_or_recover(&self.warnings).extend(warnings);
+        self.set_warnings("discovery", warnings);
         *lock_or_recover(&self.discovery) = Some(disc);
     }
 
@@ -548,6 +573,7 @@ impl Daemon {
             .android
             .mdns_discovery;
         if !enabled {
+            self.set_warnings("android_mdns", Vec::new());
             if let Some(old) = lock_or_recover(&self.android_mdns).take() {
                 old.stop();
             }
@@ -561,9 +587,10 @@ impl Daemon {
         if let Err(err) = browser.start() {
             let msg = format!("Android ADB mDNS discovery unavailable: {err}");
             crate::util::append_log_line("WARN", &msg);
-            lock_or_recover(&self.warnings).push(msg);
+            self.set_warnings("android_mdns", vec![msg]);
             return;
         }
+        self.set_warnings("android_mdns", Vec::new());
         *guard = Some(browser);
     }
 
@@ -758,11 +785,8 @@ impl Daemon {
                 }
             }
         }
-        {
-            let warnings = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
-            for w in warnings.iter() {
-                lines.push(format!("[daemon] {w}"));
-            }
+        for w in self.all_warnings() {
+            lines.push(format!("[daemon] {w}"));
         }
         let android_st = self.controller.android_session.status();
         if let Some(arr) = android_st.get("recent_logs").and_then(|v| v.as_array()) {
