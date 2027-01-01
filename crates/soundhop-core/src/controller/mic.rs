@@ -343,9 +343,11 @@ mod tests {
                 stderr: String::new(),
             })
         }));
-        let mut st = State::default();
-        st.connected_peer = "web-broadcast".to_string();
-        st.connected_sink = "soundhop_web_broadcast".to_string();
+        let st = State {
+            connected_peer: "web-broadcast".to_string(),
+            connected_sink: "soundhop_web_broadcast".to_string(),
+            ..Default::default()
+        };
         let ctrl = Controller::new(
             Some(Config::default()),
             Some(st),

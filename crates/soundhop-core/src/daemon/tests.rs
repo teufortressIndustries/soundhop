@@ -890,28 +890,30 @@ fn test_probe_connected_peers_checks_all_multiroom_peers() {
     ctrl.set_save_enabled(false);
     let daemon = Daemon::with_controller_for_test(ctrl, None);
 
-    let mut st = crate::state::State::default();
-    st.connected_peer = "p1".to_string();
-    st.connected_host = "127.0.0.1".to_string();
-    st.connected_port = open_port;
-    st.multiroom_peers = vec![
-        crate::state::ActivePeerSession {
-            peer_id: "p1".to_string(),
-            name: "Room 1".to_string(),
-            host: "127.0.0.1".to_string(),
-            port: open_port,
-            sink_name: "soundhop_p1".to_string(),
-            module_id: 1,
-        },
-        crate::state::ActivePeerSession {
-            peer_id: "p2".to_string(),
-            name: "Room 2".to_string(),
-            host: "127.0.0.1".to_string(),
-            port: closed_port,
-            sink_name: "soundhop_p2".to_string(),
-            module_id: 2,
-        },
-    ];
+    let mut st = crate::state::State {
+        connected_peer: "p1".to_string(),
+        connected_host: "127.0.0.1".to_string(),
+        connected_port: open_port,
+        multiroom_peers: vec![
+            crate::state::ActivePeerSession {
+                peer_id: "p1".to_string(),
+                name: "Room 1".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: open_port,
+                sink_name: "soundhop_p1".to_string(),
+                module_id: 1,
+            },
+            crate::state::ActivePeerSession {
+                peer_id: "p2".to_string(),
+                name: "Room 2".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: closed_port,
+                sink_name: "soundhop_p2".to_string(),
+                module_id: 2,
+            },
+        ],
+        ..Default::default()
+    };
     assert!(!daemon.probe_connected_peers(&st));
 
     st.multiroom_peers.pop();

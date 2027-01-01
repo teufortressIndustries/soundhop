@@ -1673,10 +1673,12 @@ mod tests {
 
         let mut cfg = Config::default();
         cfg.sharing.enabled = false;
-        let mut st = State::default();
-        st.connected_peer = "pbjj".to_string();
-        st.connected_sink = "soundhop_pbjj_b84fd5".to_string();
-        st.connected_module = 102;
+        let st = State {
+            connected_peer: "pbjj".to_string(),
+            connected_sink: "soundhop_pbjj_b84fd5".to_string(),
+            connected_module: 102,
+            ..Default::default()
+        };
         let ctrl = Controller::new(
             Some(cfg),
             Some(st),
