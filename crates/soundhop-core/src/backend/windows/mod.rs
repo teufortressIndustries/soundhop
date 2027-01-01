@@ -1405,7 +1405,10 @@ mod tests {
         let nets = crate::util::effective_allowed_networks_with_active(&[], &active);
         assert!(is_ip_allowed(&"127.0.0.1".parse().unwrap(), &nets));
         assert!(is_ip_allowed(&"192.168.1.42".parse().unwrap(), &nets));
-        assert!(is_ip_allowed(&"::ffff:192.168.1.42".parse().unwrap(), &nets));
+        assert!(is_ip_allowed(
+            &"::ffff:192.168.1.42".parse().unwrap(),
+            &nets
+        ));
         assert!(!is_ip_allowed(&"10.0.0.5".parse().unwrap(), &nets));
         assert!(!is_ip_allowed(&"172.16.5.1".parse().unwrap(), &nets));
         assert!(!is_ip_allowed(&"8.8.8.8".parse().unwrap(), &nets));

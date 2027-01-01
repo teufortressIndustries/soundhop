@@ -794,7 +794,10 @@ pub fn try_acquire_instance_lock(name: &str) -> Option<InstanceLock> {
     try_acquire_instance_lock_at(instance_lock_path(name), instance_lock_info_path(name))
 }
 
-pub fn try_acquire_instance_lock_at(lock_path: PathBuf, info_path: PathBuf) -> Option<InstanceLock> {
+pub fn try_acquire_instance_lock_at(
+    lock_path: PathBuf,
+    info_path: PathBuf,
+) -> Option<InstanceLock> {
     if let Some(parent) = lock_path.parent() {
         let _ = ensure_dir(parent);
     }

@@ -30,8 +30,8 @@ mod menu;
 #[cfg(test)]
 mod tests;
 
-pub use menu::build_tray_menu;
 use actions::{handle_menu_action, spawn_self_args};
+pub use menu::build_tray_menu;
 use menu::{
     build_tray_menu_from_snapshot, collect_tray_snapshot, format_tray_tooltip, TrayMenuSnapshot,
 };
@@ -633,4 +633,3 @@ pub fn run_tray(verbose: bool) -> Result<i32, String> {
     }
     Ok(0)
 }
-

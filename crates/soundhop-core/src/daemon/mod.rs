@@ -126,7 +126,10 @@ impl Daemon {
 
     fn daemon_lock_paths(&self) -> (PathBuf, PathBuf) {
         if let Some(ref sock) = self.ipc_path {
-            (sock.with_extension("lock"), sock.with_extension("lock.info"))
+            (
+                sock.with_extension("lock"),
+                sock.with_extension("lock.info"),
+            )
         } else {
             (
                 crate::util::instance_lock_path("daemon"),
@@ -776,4 +779,3 @@ impl Daemon {
         lines
     }
 }
-

@@ -253,9 +253,11 @@ impl Controller {
             return false;
         }
         if !st.multiroom_peers.is_empty() {
-            st.multiroom_peers
-                .iter()
-                .all(|sess| guard.get(&sess.peer_id).is_some_and(OutboundSessionHandle::is_running))
+            st.multiroom_peers.iter().all(|sess| {
+                guard
+                    .get(&sess.peer_id)
+                    .is_some_and(OutboundSessionHandle::is_running)
+            })
         } else {
             guard
                 .get(&st.connected_peer)
@@ -1740,7 +1742,18 @@ mod tests {
         let ctrl = Controller::new(
             None,
             None,
-            Some(Arc::new(crate::backend::linux::LinuxAudioBackend::with_runner(Arc::new(MockRunner::new(|args, _| Ok(CommandResult { args: args.to_vec(), returncode: 0, stdout: String::new(), stderr: String::new() })))))),
+            Some(Arc::new(
+                crate::backend::linux::LinuxAudioBackend::with_runner(Arc::new(MockRunner::new(
+                    |args, _| {
+                        Ok(CommandResult {
+                            args: args.to_vec(),
+                            returncode: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        })
+                    },
+                ))),
+            )),
             Some(cfg_path),
             Some(st_path.clone()),
             false,
@@ -1756,7 +1769,9 @@ mod tests {
 
         // External process removes revoked-peer from state.json (changes file size -> stamp changes).
         let mut disk_st = State::load(Some(&st_path));
-        disk_st.trusted_peers.retain(|p| p.device_id != "revoked-peer");
+        disk_st
+            .trusted_peers
+            .retain(|p| p.device_id != "revoked-peer");
         disk_st.save(Some(&st_path)).unwrap();
 
         ctrl.reload_from_disk();
@@ -1772,7 +1787,18 @@ mod tests {
         let ctrl = Controller::new(
             Some(Config::default()),
             Some(State::default()),
-            Some(Arc::new(crate::backend::linux::LinuxAudioBackend::with_runner(Arc::new(MockRunner::new(|args, _| Ok(CommandResult { args: args.to_vec(), returncode: 0, stdout: String::new(), stderr: String::new() })))))),
+            Some(Arc::new(
+                crate::backend::linux::LinuxAudioBackend::with_runner(Arc::new(MockRunner::new(
+                    |args, _| {
+                        Ok(CommandResult {
+                            args: args.to_vec(),
+                            returncode: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        })
+                    },
+                ))),
+            )),
             None,
             None,
             false,
@@ -1799,9 +1825,9 @@ mod tests {
     #[cfg(feature = "gstreamer")]
     #[test]
     fn test_mixed_multiroom_reports_mixed_transport_label() {
-        use std::net::TcpListener;
         use crate::state::ActivePeerSession;
         use crate::transport::PlaybackEndpoint;
+        use std::net::TcpListener;
 
         let free_port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -1816,7 +1842,18 @@ mod tests {
         let srv = Controller::new(
             Some(srv_cfg),
             Some(State::default()),
-            Some(Arc::new(crate::backend::linux::LinuxAudioBackend::with_runner(Arc::new(MockRunner::new(|args, _| Ok(CommandResult { args: args.to_vec(), returncode: 0, stdout: String::new(), stderr: String::new() })))))),
+            Some(Arc::new(
+                crate::backend::linux::LinuxAudioBackend::with_runner(Arc::new(MockRunner::new(
+                    |args, _| {
+                        Ok(CommandResult {
+                            args: args.to_vec(),
+                            returncode: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        })
+                    },
+                ))),
+            )),
             None,
             None,
             false,
@@ -1845,7 +1882,18 @@ mod tests {
         let cli = Controller::new(
             Some(cli_cfg),
             Some(State::default()),
-            Some(Arc::new(crate::backend::linux::LinuxAudioBackend::with_runner(Arc::new(MockRunner::new(|args, _| Ok(CommandResult { args: args.to_vec(), returncode: 0, stdout: String::new(), stderr: String::new() })))))),
+            Some(Arc::new(
+                crate::backend::linux::LinuxAudioBackend::with_runner(Arc::new(MockRunner::new(
+                    |args, _| {
+                        Ok(CommandResult {
+                            args: args.to_vec(),
+                            returncode: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        })
+                    },
+                ))),
+            )),
             None,
             None,
             false,

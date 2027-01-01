@@ -218,4 +218,3 @@ pub fn parse_dumpsys_audio_bluetooth(output: &str) -> BluetoothAudioState {
         profile,
     }
 }
-

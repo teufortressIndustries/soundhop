@@ -8,9 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::backend::AudioBackend;
-use crate::constants::{
-    DEFAULT_AUDIO_BIT_RATE, DEFAULT_AUDIO_BUFFER_MS, DEFAULT_AUDIO_CODEC,
-};
+use crate::constants::{DEFAULT_AUDIO_BIT_RATE, DEFAULT_AUDIO_BUFFER_MS, DEFAULT_AUDIO_CODEC};
 use crate::util::now_secs;
 
 use super::{AndroidError, AndroidManager};
@@ -465,4 +463,3 @@ impl AndroidCaptureSession {
         self.status()
     }
 }
-

@@ -719,9 +719,7 @@ impl AudioBackend for LinuxAudioBackend {
             let is_peer_null_sink = module.name == "module-null-sink"
                 && sn != WEB_BROADCAST_SINK_NAME
                 && !sn.starts_with("soundhop_rem_mic_sink_");
-            if (is_tunnel_or_combine || is_peer_null_sink)
-                && self.unload_module(module.id, true)?
-            {
+            if (is_tunnel_or_combine || is_peer_null_sink) && self.unload_module(module.id, true)? {
                 removed.push(module.id);
             }
         }
@@ -1736,15 +1734,7 @@ mod tests {
             assert!(set_def_pos > loopback_pos);
         }
 
-        backend.stop_send_mic_to_remote(
-            "192.168.1.50",
-            4713,
-            r_null,
-            r_remap,
-            l_tun,
-            l_loop,
-            None,
-        );
+        backend.stop_send_mic_to_remote("192.168.1.50", 4713, r_null, r_remap, l_tun, l_loop, None);
         let calls = unloaded.lock().unwrap();
         assert_eq!(
             calls
@@ -2088,7 +2078,11 @@ mod tests {
             .pactl_call(&["-s", "192.168.1.50:4713", "info"], true)
             .unwrap();
         backend
-            .pactl_call_with_cookie(&["-s", "192.168.1.50:4713", "info"], true, Some(&cookie_file))
+            .pactl_call_with_cookie(
+                &["-s", "192.168.1.50:4713", "info"],
+                true,
+                Some(&cookie_file),
+            )
             .unwrap();
 
         let envs = recorded_envs.lock().unwrap();

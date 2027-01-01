@@ -377,15 +377,10 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let remote = cli
-                .sht3_outbounds
-                .lock()
-                .unwrap()
-                .get("srv-vol")
-                .map(|h| {
-                    let t = h.telemetry();
-                    (t.remote_volume, t.remote_muted)
-                });
+            let remote = cli.sht3_outbounds.lock().unwrap().get("srv-vol").map(|h| {
+                let t = h.telemetry();
+                (t.remote_volume, t.remote_muted)
+            });
             if remote == Some((60, true)) {
                 break;
             }

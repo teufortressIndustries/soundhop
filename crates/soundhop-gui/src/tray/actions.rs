@@ -630,4 +630,3 @@ pub(super) fn copy_text_to_clipboard(text: &str) -> bool {
     }
     false
 }
-

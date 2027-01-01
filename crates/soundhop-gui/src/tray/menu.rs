@@ -73,7 +73,8 @@ pub(super) struct TrayMenuSnapshot {
     pub(super) web_localhost_url: String,
     pub(super) web_client_count: usize,
     pub(super) badge: TrayBadgeState,
-    pub(super) signature: String,}
+    pub(super) signature: String,
+}
 
 impl TrayMenuSnapshot {
     fn primary_web_url(&self) -> &str {
@@ -927,4 +928,3 @@ pub(super) fn compute_menu_signature(
         web_primary_url,
     )
 }
-

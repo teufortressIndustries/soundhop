@@ -286,8 +286,7 @@ impl Controller {
     fn unload_existing_null_sinks(&self, sink_name: &str) {
         if let Ok(modules) = self.backend.modules() {
             for m in modules {
-                if m.name == "module-null-sink"
-                    && m.arg("sink_name").as_deref() == Some(sink_name)
+                if m.name == "module-null-sink" && m.arg("sink_name").as_deref() == Some(sink_name)
                 {
                     let _ = self.backend.unload_module(m.id, true);
                 }

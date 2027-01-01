@@ -24,7 +24,6 @@ use crate::util::{
     SystemRunner,
 };
 
-
 mod bluetooth;
 mod capture;
 mod mdns;
@@ -35,9 +34,7 @@ pub use bluetooth::{
     is_bluetooth_affected_source, parse_dumpsys_audio_bluetooth, BluetoothAudioState,
 };
 pub use capture::AndroidCaptureSession;
-pub use mdns::{
-    parse_adb_mdns_service_info, parse_adb_mdns_services_output, AdbMdnsBrowser,
-};
+pub use mdns::{parse_adb_mdns_service_info, parse_adb_mdns_services_output, AdbMdnsBrowser};
 
 #[derive(Debug, Error)]
 pub enum AndroidError {
@@ -1175,4 +1172,3 @@ pub fn extract_zip_safely(archive_path: &Path, dest_dir: &Path) -> Result<(), An
     }
     Ok(())
 }
-

@@ -76,7 +76,6 @@ impl AndroidSupervisorState {
     }
 }
 
-
 impl Daemon {
     pub(super) fn probe_connected_peers(&self, st: &crate::state::State) -> bool {
         if !st.multiroom_peers.is_empty() {
@@ -886,7 +885,6 @@ impl Daemon {
             }
         }
     }
-
 }
 
 pub(super) fn split_wifi_serial(serial: &str) -> (String, u16) {
@@ -899,4 +897,3 @@ pub(super) fn split_wifi_serial(serial: &str) -> (String, u16) {
     }
     (String::new(), 5555)
 }
-
