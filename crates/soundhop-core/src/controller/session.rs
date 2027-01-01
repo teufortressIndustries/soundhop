@@ -283,6 +283,7 @@ impl Controller {
             })
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn unload_existing_null_sinks(&self, sink_name: &str) {
         if let Ok(modules) = self.backend.modules() {
             for m in modules {

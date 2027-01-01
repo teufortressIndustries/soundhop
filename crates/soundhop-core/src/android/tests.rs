@@ -3,7 +3,6 @@ use crate::backend::AudioBackend;
 use mdns_sd::ServiceInfo;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
-use std::thread;
 
 #[test]
 fn test_parse_adb_devices_and_encoders() {
@@ -221,7 +220,7 @@ fn test_virtual_mic_cleanup_on_exited_child_and_load_failure() {
         if !session.is_active() {
             break;
         }
-        thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!session.is_active());
     let recorded = calls.lock().unwrap().clone();
